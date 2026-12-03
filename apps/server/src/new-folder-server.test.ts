@@ -1,0 +1,146 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import type { Params } from "@whaleshark/protocol";
+import { expect, test, vi } from "vite-plus/test";
+import { testGitEnvironment, writeGitWrapper } from "./git-test-support.ts";
+import {
+  connect,
+  dataDir,
+  folder,
+  home,
+  refusal,
+  root,
+  start,
+  useSessionServers,
+} from "./test-session-server.ts";
+import type { ProtocolClient } from "./test-support.ts";
+import { firstTools } from "./tools/first-tools.ts";
+
+vi.setConfig({ testTimeout: 60000 });
+useSessionServers();
+
+const create = async (client: ProtocolClient, params: Params<"projects.create">) =>
+  (await client.client.call("projects.create", params)).project;
+const refused = async (client: ProtocolClient, params: Params<"projects.create">) =>
+  refusal(client.client.call("projects.create", params));
+
+async function connected(setup = "sessions", env = testGitEnvironment(root)) {
+  await start(setup, env as Record<string, string>);
+  return connect();
+}
+
+test("a name alone makes the folder in ~/projects, with a Git repository a session can work in", async () => {
+  const client = await connected();
+  const project = await create(client, { name: "My first app" });
+  const path = join(home, "projects", "My first app");
+  expect(project).toMatchObject({ name: "My first app", path, trust: "trusted" });
+  expect(readdirSync(path)).toEqual([".git"]);
+  const bases = await client.client.call("worktrees.bases", { project: project.id });
+  expect(bases.current.commit).toBeNull();
+  const status = await client.client.call("git.status", { target: { project: project.id } });
+  expect(status.repository).toMatchObject({ head: null });
+
+  expect((await create(client, { name: "Zweites Spiel 🐋" })).path).toBe(
+    join(home, "projects", "Zweites Spiel 🐋"),
+  );
+  expect((await create(client, { name: "elsewhere", parent: folder })).path).toBe(
+    join(folder, "elsewhere"),
+  );
+});
+
+test("only the folder that the request makes is trusted, and its trust can be changed", async () => {
+  const client = await connected();
+  const made = await create(client, { name: "made" });
+  expect(made.trust).toBe("trusted");
+  await client.client.call("projects.setTrust", { project: made.id, trust: "untrusted" });
+  await client.waitForEvent(
+    (event) =>
+      event.name === "directory.changed" && JSON.stringify(event.data).includes('"untrusted"'),
+  );
+
+  const before = join(folder, "before");
+  mkdirSync(before);
+  expect((await refused(client, { name: "before", parent: folder })).code).toBe("already_exists");
+  const { project: added } = await client.client.call("projects.add", { path: before });
+  expect(added.trust).toBe("ask");
+  expect((await create(client, { name: "inside", parent: before })).trust).toBe("ask");
+  await client.client.call("projects.setTrust", { project: added.id, trust: "trusted" });
+  expect((await create(client, { name: "inside too", parent: before })).trust).toBe("trusted");
+});
+
+test("no tool of an agent adds a project or makes one", () => {
+  const names = firstTools().map(({ name }) => name);
+  expect(names.filter((name) => name.includes("project"))).toEqual(["project_list"]);
+});
+
+test("without a Git that works the project is a plain folder", async () => {
+  const env = testGitEnvironment(root);
+  const bin = join(home, "bin");
+  mkdirSync(bin);
+  writeGitWrapper(bin, env, 'case " $* " in *" init "*) mkdir .git; exit 1;; esac');
+  const client = await connected("sessions", { ...env, PATH: `${bin}:${env.PATH}` });
+  const { path } = await create(client, { name: "plain" });
+  expect(readdirSync(path)).toEqual([]);
+  expect((await client.client.call("folders.list", { path })).project).toBeDefined();
+});
+
+test("a name in use, a name that is no folder name and a place that takes no folder are refused, with nothing made", async () => {
+  const client = await connected();
+  for (const name of ["", ".", "..", "-x", "a/b", "a\n", "é".repeat(128)])
+    expect((await refused(client, { name })).code, name).toBe("invalid_params");
+  expect(existsSync(join(home, "projects"))).toBe(false);
+
+  mkdirSync(join(folder, "taken"));
+  writeFileSync(join(folder, "file"), "kept");
+  symlinkSync("missing", join(folder, "broken"));
+  for (const name of ["taken", "file", "broken"])
+    expect(await refused(client, { name, parent: folder })).toEqual({
+      code: "already_exists",
+      message: `A file or folder named ${name} is already in that folder.`,
+    });
+
+  const locked = join(root, "locked");
+  mkdirSync(locked, { mode: 0o500 });
+  const staging = join(root, ".whaleshark-clone-246811cc-340b-44c3-a90a-0281ec370647");
+  mkdirSync(staging);
+  for (const [parent, code] of [
+    [join(root, "absent"), "not_found"],
+    [join(folder, "file"), "not_a_folder"],
+    [locked, "permission_denied"],
+    [dataDir, "not_allowed"],
+    [staging, "not_allowed"],
+  ] as const)
+    expect((await refused(client, { name: "new", parent })).code, parent).toBe(code);
+
+  await client.client.call("settings.update", { worktreeFolder: join(root, "worktrees") });
+  expect((await refused(client, { name: "worktrees", parent: root })).code).toBe("not_allowed");
+  expect(existsSync(join(root, "worktrees"))).toBe(false);
+
+  writeFileSync(join(home, "projects"), "a file");
+  expect((await refused(client, { name: "new" })).code).toBe("not_a_folder");
+  rmSync(join(home, "projects"));
+  expect(readdirSync(folder).sort()).toEqual(["broken", "file", "taken"]);
+  expect(statSync(join(folder, "taken")).isDirectory()).toBe(true);
+});
+
+test("two requests for one name make one project, and a full server makes no folder", async () => {
+  const client = await connected("few-projects");
+  const replies = await Promise.allSettled([
+    create(client, { name: "same" }),
+    create(client, { name: "same" }),
+  ]);
+  expect(replies.map((reply) => reply.status).sort()).toEqual(["fulfilled", "rejected"]);
+  await create(client, { name: "second" });
+  await create(client, { name: "third" });
+  expect((await refused(client, { name: "fourth" })).code).toBe("too_many_projects");
+  expect(readdirSync(join(home, "projects")).sort()).toEqual(["same", "second", "third"]);
+});

@@ -1,0 +1,34 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { cleanup } from "@testing-library/react";
+import { afterEach } from "vite-plus/test";
+import { resetComments, resetSeenFiles } from "../changes";
+import { resetDrafts } from "../composer/drafts";
+import { resetUnsent } from "../composer";
+import { forgetConversation } from "../conversation";
+import { resetComposerFocus } from "../composer/focus";
+import { forgetAllProjectsAnswers } from "../forge/AllList";
+import { resetShowOnly } from "../sidebar-filter";
+import { leaveAllComputers, resetSavedSettings } from "../saved-settings";
+import { resetToolTabs } from "../shell/tool-tabs";
+import { setToolsWide } from "../shell/tools-wide";
+import { restoreRealTimers } from "./timers";
+
+afterEach(() => {
+  restoreRealTimers();
+  cleanup();
+  resetDrafts();
+  resetUnsent();
+  resetComments();
+  resetSeenFiles();
+  leaveAllComputers();
+  localStorage.clear();
+  sessionStorage.clear();
+  resetSavedSettings();
+  resetShowOnly();
+  resetComposerFocus();
+  resetToolTabs();
+  forgetAllProjectsAnswers();
+  forgetConversation();
+  setToolsWide(false);
+  for (const name of ["mode", "font", "scale"]) delete document.documentElement.dataset[name];
+});

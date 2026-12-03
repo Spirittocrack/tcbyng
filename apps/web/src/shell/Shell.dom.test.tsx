@@ -1,0 +1,682 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { readSavedSetting } from "../saved-settings/store";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { openSettings } from "./overlays";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { useFastClock } from "../test/fast-clock";
+import { goBack } from "../history/history";
+import { getLayout, setToolsWidth } from "../layout/layout";
+import { createMockSource } from "../sessions/mock";
+import type { Session } from "../sessions";
+import { fakeDesktopWindow, renderApp } from "../test/app";
+import { openSession, showGitTab, startGit } from "../test/git";
+import { flush, liveSource, result, sessionEntity, type FakeServer } from "../test/server";
+import { project, session } from "../test/sessions";
+import {
+  arrangementFor,
+  closeToolTab,
+  moveToolTab,
+  openToolTab,
+  resetToolTabs,
+  setToolsWidthFor,
+} from "./tool-tabs";
+import { showToolsTab } from "./tools-tab";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+const region = (name: string) => screen.queryByRole(roles[name]!, { name });
+const roles: Record<string, string> = {
+  Sidebar: "complementary",
+  Main: "main",
+  Tools: "complementary",
+  "Bottom pane": "region",
+};
+
+function button(name: string, container: HTMLElement = document.body) {
+  return within(container).getByRole("button", { name });
+}
+
+describe("regions", () => {
+  test("Help offers learning, reporting, the app's own actions and its version, in that order", async () => {
+    const restart = vi.fn();
+    const { user } = renderApp({
+      desktop: { window: { ...fakeDesktopWindow().window, restart }, app: { version: "1.2.3" } },
+    });
+    await user.click(button("Help", region("Sidebar")!));
+    expect((await screen.findAllByRole("menuitem")).map((item) => item.textContent)).toEqual([
+      "Getting started",
+      "Keyboard shortcutsCtrl+/",
+      "What's new",
+      "Documentation",
+      "Report a problem…",
+      "Check for updates",
+      "Restart",
+      "Whaleshark 1.2.3",
+    ]);
+    expect(within(screen.getByRole("menu")).getAllByRole("separator")).toHaveLength(3);
+    await user.click(screen.getByRole("menuitem", { name: "Restart" }));
+    expect(restart).toHaveBeenCalledOnce();
+  });
+});
+
+describe("sidebar", () => {
+  test("the tooltip of Settings stays hidden when focus comes back from the settings", async () => {
+    const { user } = renderApp();
+    await user.click(button("Settings"));
+    await screen.findByRole("dialog");
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(button("Settings")));
+    await act(async () => {});
+    expect(document.querySelector(".floating-layer")).toBeNull();
+  });
+
+  test("its toggle and Ctrl+B hide it, and the toggle and instance badge then sit in the centre top bar", async () => {
+    const { user } = renderApp({ desktop: { instance: { kind: "other", label: "dev-1" } } });
+    const badge = () => within(region("Main")!).getByRole("note", { name: "Instance dev-1" });
+    expect(badge()).toBeTruthy();
+    expect(within(region("Sidebar")!).queryByRole("button", { name: "Main menu" })).toBeNull();
+    const toggle = button("Sidebar", region("Sidebar")!);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    await user.click(toggle);
+    expect(region("Sidebar")).toBeNull();
+    expect(badge()).toBeTruthy();
+    const moved = button("Sidebar", region("Main")!);
+    expect(moved.getAttribute("aria-pressed")).toBe("false");
+    expect(document.activeElement).toBe(moved);
+    expect(within(region("Main")!).queryByRole("button", { name: "Main menu" })).toBeNull();
+    await user.click(moved);
+    expect(region("Sidebar")).toBeTruthy();
+    expect(within(region("Main")!).queryByRole("button", { name: "Sidebar" })).toBeNull();
+    await user.keyboard("{Control>}b{/Control}");
+    expect(region("Sidebar")).toBeNull();
+    await user.keyboard("{Control>}b{/Control}");
+    expect(region("Sidebar")).toBeTruthy();
+  });
+});
+
+describe("sheets", () => {
+  test("the page, the tools and the terminal are sheets of their own, each pane as wide as its size with the gap in front, and a wide pane fills the window without one", async () => {
+    const { user } = renderApp();
+    const sheets = () => document.querySelectorAll(".sheet");
+    const pane = () => document.querySelector<HTMLElement>('[data-region="tools"]')!;
+    expect(region("Sidebar")!.querySelector(".sheet")).toBeNull();
+    expect(region("Main")!.classList.contains("sheet")).toBe(true);
+    expect(sheets()).toHaveLength(3);
+    expect(pane().style.width).toBe("0px");
+    await user.click(button("Tools pane"));
+    const handle = screen.getByRole("separator", { name: "Resize tools pane" });
+    expect(pane().style.width).toBe(`${Number(handle.getAttribute("aria-valuenow")) + 8}px`);
+    await user.click(button("Make wide"));
+    expect(pane().style.width).toBe("");
+  });
+
+  test("the header shows a session's title, then its project", async () => {
+    const { user } = renderApp({
+      source: createMockSource({
+        projects: [project("p1", "lantern")],
+        sessions: [session("s1", { title: "Trim the wick", project: "p1" })],
+      }),
+    });
+    await user.click(screen.getByRole("button", { name: /^Trim the wick,/ }));
+    const title = region("Main")!.querySelector("[data-page-title]")!;
+    expect(title.textContent).toBe("Trim the wick");
+    expect(title.nextElementSibling?.textContent).toBe("lantern");
+    expect(button("Session menu", region("Main")!)).toBeTruthy();
+  });
+});
+
+describe("panes", () => {
+  beforeEach(useFastClock);
+
+  test("the tools pane toggle and Ctrl+Alt+B show and hide the tools pane, and the toggle's tooltip shows the shortcut", async () => {
+    const { user } = renderApp();
+    const main = region("Main")!;
+    const toggle = button("Tools pane", main);
+    await user.tab();
+    act(() => toggle.focus());
+    expect((await screen.findByText("Ctrl+Alt+B")).closest("kbd")).toBeTruthy();
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(button("Bottom pane", main)).toBeTruthy();
+    await user.click(toggle);
+    const tools = region("Tools")!;
+    expect(within(tools).getByText("Open beside the session")).toBeTruthy();
+    expect(button("Tools pane", tools).getAttribute("aria-pressed")).toBe("true");
+    expect(button("Bottom pane", tools)).toBeTruthy();
+    expect(within(main).queryByRole("button", { name: "Bottom pane" })).toBeNull();
+    expect(document.activeElement).toBe(button("Tools pane", tools));
+    await user.click(button("Tools pane", tools));
+    expect(button("Bottom pane", main)).toBeTruthy();
+    expect(document.activeElement).toBe(button("Tools pane", main));
+    await user.keyboard("{Control>}{Alt>}b{/Alt}{/Control}");
+    expect(region("Tools")).toBeTruthy();
+    await user.keyboard("{Control>}{Alt>}b{/Alt}{/Control}");
+    expect(region("Tools")).toBeNull();
+    await user.keyboard("{Control>}{Alt>}b{/Alt}{/Control}");
+    expect(region("Tools")).toBeTruthy();
+  });
+
+  test("Forge hides the tools pane and greys out its toggle and shortcut, and a session gets it back as left", async () => {
+    const page = "Forge";
+    const { user } = renderApp();
+    await user.click(button("Tools pane", region("Main")!));
+    await user.click(screen.getByRole("button", { name: /^Files/ }));
+    await user.click(button(page, region("Sidebar")!));
+    expect(region("Tools")).toBeNull();
+    const toggle = button("Tools pane", region("Main")!);
+    expect(toggle.getAttribute("aria-disabled")).toBe("true");
+    await user.hover(toggle);
+    expect(await screen.findByText("The tools pane is for sessions")).toBeTruthy();
+    await user.click(toggle);
+    await user.keyboard("{Control>}{Alt>}b{/Alt}{/Control}");
+    expect(region("Tools")).toBeNull();
+    expect(getLayout().state.tools).toBe(true);
+    await user.click(button("New session", region("Sidebar")!));
+    const tools = region("Tools")!;
+    expect(within(tools).getByRole("tab", { name: "Files" }).getAttribute("aria-selected")).toBe(
+      "true",
+    );
+  });
+
+  test("the bottom pane toggle, Ctrl+` and the close button show and hide the bottom pane, and a drag or the arrow keys resize it within its limits until a double-click resets it", async () => {
+    const { user } = renderApp();
+    const toggle = button("Bottom pane", region("Main")!);
+    await user.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    const bottom = region("Bottom pane")!;
+    expect(within(bottom).getByText("Open a session to use a terminal")).toBeTruthy();
+    await user.click(button("Close bottom pane", bottom));
+    expect(region("Bottom pane")).toBeNull();
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(document.activeElement).toBe(toggle);
+    await user.keyboard("{Control>}`{/Control}");
+    expect(region("Bottom pane")).toBeTruthy();
+    const handle = screen.getByRole("separator", { name: "Resize bottom pane" });
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientY: 660 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientY: 600 });
+    expect(handle.getAttribute("aria-valuenow")).toBe("300");
+    fireEvent.pointerMove(handle, { pointerId: 1, clientY: 0 });
+    expect(handle.getAttribute("aria-valuenow")).toBe("700");
+    fireEvent.pointerMove(handle, { pointerId: 1, clientY: 900 });
+    expect(handle.getAttribute("aria-valuenow")).toBe("120");
+    fireEvent.pointerUp(handle, { pointerId: 1 });
+    expect(region("Bottom pane")).toBeTruthy();
+    expect(getLayout().state.bottomHeight).toBe(120);
+    expect(handle.getAttribute("aria-orientation")).toBe("horizontal");
+    expect(handle.getAttribute("aria-valuemin")).toBe("120");
+    expect(handle.getAttribute("aria-valuemax")).toBe("700");
+    fireEvent.keyDown(handle, { key: "ArrowUp" });
+    expect(handle.getAttribute("aria-valuenow")).toBe("136");
+    await user.dblClick(handle);
+    expect(handle.getAttribute("aria-valuenow")).toBe("240");
+    await user.keyboard("{Control>}`{/Control}");
+    expect(region("Bottom pane")).toBeNull();
+  });
+
+  test("the tools pane handle moves 16px per arrow key, stops at its limits and resets on double-click", async () => {
+    const { user } = renderApp();
+    await user.click(button("Tools pane"));
+    const handle = screen.getByRole("separator", { name: "Resize tools pane" });
+    expect(handle.getAttribute("aria-orientation")).toBe("vertical");
+    expect(handle.getAttribute("aria-valuenow")).toBe("480");
+    expect(handle.getAttribute("aria-valuemin")).toBe("320");
+    expect(handle.getAttribute("aria-valuemax")).toBe(String(1440 - 296 - 400));
+    const press = (key: string, times = 1) => {
+      for (let pressed = 0; pressed < times; pressed++) fireEvent.keyDown(handle, { key });
+    };
+    press("ArrowLeft");
+    expect(handle.getAttribute("aria-valuenow")).toBe("496");
+    press("ArrowRight", 2);
+    expect(handle.getAttribute("aria-valuenow")).toBe("464");
+    act(() => setToolsWidth(735));
+    press("ArrowLeft", 2);
+    expect(handle.getAttribute("aria-valuenow")).toBe("744");
+    act(() => setToolsWidth(330));
+    press("ArrowRight", 2);
+    expect(handle.getAttribute("aria-valuenow")).toBe("320");
+    expect(getLayout().state.toolsWidth).toBe(320);
+    await user.dblClick(handle);
+    expect(handle.getAttribute("aria-valuenow")).toBe("480");
+  });
+});
+
+describe("window controls", () => {
+  test("each control calls the desktop interface, the middle one follows maximising, and they move with the cluster", async () => {
+    const { window, report } = fakeDesktopWindow();
+    const { user } = renderApp({ desktop: { window } });
+    expect(document.querySelectorAll("[data-drag-region]")).toHaveLength(3);
+    await user.click(button("Minimise"));
+    await user.click(button("Maximise"));
+    await user.click(button("Close"));
+    expect(window.minimise).toHaveBeenCalledOnce();
+    expect(window.toggleMaximise).toHaveBeenCalledOnce();
+    expect(window.close).toHaveBeenCalledOnce();
+    act(() => report(true));
+    expect(button("Restore")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Maximise" })).toBeNull();
+    act(() => report(false));
+    expect(button("Maximise")).toBeTruthy();
+    expect(button("Close", region("Main")!)).toBeTruthy();
+    await user.click(button("Tools pane"));
+    expect(button("Close", region("Tools")!)).toBeTruthy();
+  });
+});
+
+describe("dragging a resize handle", () => {
+  function widthWrites(setItem: { mock: { calls: unknown[][] } }) {
+    return setItem.mock.calls
+      .filter(([key]) => key === "whaleshark.setting.tools.width")
+      .map(([, value]) => JSON.parse(value as string));
+  }
+
+  test("the sidebar follows its right edge, remembers the width and resets on double click", () => {
+    renderApp();
+    const handle = screen.getByRole("separator", { name: "Resize sidebar" });
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 296 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 360 });
+    fireEvent.pointerUp(handle, { pointerId: 1, clientX: 360 });
+    expect(readSavedSetting("sidebar.width")).toBe(360);
+    fireEvent.keyDown(handle, { key: "ArrowLeft" });
+    expect(handle.getAttribute("aria-valuenow")).toBe("344");
+    fireEvent.doubleClick(handle);
+    expect(handle.getAttribute("aria-valuenow")).toBe("296");
+  });
+
+  test("a drag resizes the tools pane and stores the size once, on release, and hiding the pane ends a drag", async () => {
+    const { user } = renderApp();
+    await user.click(button("Tools pane"));
+    const handle = screen.getByRole("separator", { name: "Resize tools pane" });
+    const setItem = vi.spyOn(Storage.prototype, "setItem");
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 960 });
+    expect(document.documentElement.dataset.resizing).toBe("vertical");
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 700 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 660 });
+    expect(handle.getAttribute("aria-valuenow")).toBe("744");
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 900 });
+    expect(handle.getAttribute("aria-valuenow")).toBe("540");
+    expect(widthWrites(setItem)).toEqual([]);
+    fireEvent.pointerUp(handle, { pointerId: 1, clientX: 900 });
+    expect(widthWrites(setItem)).toEqual([{ value: 540 }]);
+    expect(document.documentElement.dataset.resizing).toBeUndefined();
+    setItem.mockRestore();
+    fireEvent.pointerDown(handle, { pointerId: 1, button: 0, clientX: 760 });
+    fireEvent.pointerMove(handle, { pointerId: 1, clientX: 740 });
+    expect(document.documentElement.dataset.resizing).toBe("vertical");
+    await user.keyboard("{Control>}{Alt>}b{/Alt}{/Control}");
+    expect(screen.queryByRole("separator", { name: "Resize tools pane" })).toBeNull();
+    expect(document.documentElement.dataset.resizing).toBeUndefined();
+  });
+});
+
+describe("sidebar entries", () => {
+  const pages = () =>
+    within(screen.getByRole("navigation", { name: "Pages" }))
+      .getAllByRole("button")
+      .map((entry) => entry.textContent);
+
+  test("Bots says that it is not here yet, and leads to the automations", async () => {
+    const { user } = renderApp();
+    await user.click(button("Bots", region("Sidebar")!));
+    const bots = within(screen.getByRole("region", { name: "Bots" }));
+    expect(bots.getByText(/^Bots are not here yet\./)).toBeTruthy();
+    await user.click(bots.getByRole("button", { name: "Automations" }));
+    expect(screen.queryByRole("region", { name: "Bots" })).toBeNull();
+    expect(await screen.findByRole("region", { name: "Automations" })).toBeTruthy();
+  });
+
+  test("follow the order and the switches in Settings, and are kept", async () => {
+    const { user } = renderApp();
+    expect(pages()).toEqual(["Forge", "Bots", "Automations"]);
+    await user.click(button("Settings", region("Sidebar")!));
+    const group = within(await screen.findByRole("dialog", { name: "General" })).getByRole("list", {
+      name: "At the top",
+    });
+    within(group).getByRole("button", { name: "Move Automations, 3 of 3" }).focus();
+    await user.keyboard("{ArrowDown}{ArrowUp}");
+    expect(screen.getByText("Automations is now 2 of 3.").getAttribute("role")).toBe("status");
+    expect(
+      within(group)
+        .getAllByRole("switch")
+        .map((entry) => entry.getAttribute("aria-label")),
+    ).toEqual(["Show Forge", "Show Automations", "Show Bots"]);
+    expect(document.activeElement).toBe(
+      within(group).getByRole("button", { name: "Move Automations, 2 of 3" }),
+    );
+    await user.click(within(group).getByRole("switch", { name: "Show Bots" }));
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(pages()).toEqual(["Forge", "Automations"]);
+    expect(readSavedSetting("sidebar.order")).toEqual(["forge", "automations", "bots"]);
+    expect(readSavedSetting("sidebar.bots")).toBe(false);
+  });
+
+  test("a handle carries its entry along with the pointer until it is let go", async () => {
+    renderApp();
+    act(() => openSettings("general"));
+    const list = await screen.findByRole("list", { name: "At the top" });
+    const places = () => [...list.children].map((row) => row.textContent);
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      const at = [...list.children].indexOf(this);
+      return new DOMRect(0, Math.max(at, 0) * 32, 248, 32);
+    });
+    const handle = within(list).getByRole("button", { name: "Move Forge, 1 of 3" });
+    fireEvent.pointerDown(handle, { button: 0, clientY: 10 });
+    fireEvent.pointerMove(window, { clientY: 90 });
+    expect(places()).toEqual(["Bots", "Automations", "Forge"]);
+    fireEvent.pointerMove(window, { clientY: 40 });
+    expect(places()).toEqual(["Bots", "Forge", "Automations"]);
+    fireEvent.pointerUp(window);
+    fireEvent.pointerMove(window, { clientY: 10 });
+    expect(places()).toEqual(["Bots", "Forge", "Automations"]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe("read marks", () => {
+  let focused = true;
+
+  beforeEach(() => {
+    focused = true;
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+  });
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function start(sessions: Session[]) {
+    const source = createMockSource({ projects: [project("p1", "whaleshark")], sessions });
+    const markRead = vi.spyOn(source, "markRead");
+    const markSeen = vi.spyOn(source, "markSeen");
+    return { ...renderApp({ source }), source, markRead, markSeen };
+  }
+
+  const row = (title: string) => screen.getByRole("button", { name: new RegExp(`^${title},`) });
+  const unread = (title: string) => row(title).querySelector('[data-mark="unread"]') !== null;
+
+  describe("read marks while a session is shown", () => {
+    test("opening an unread session marks it read, and a session that is not shown is never marked", async () => {
+      const { user, source, markRead, markSeen } = start([
+        session("a", { title: "Open", unread: true }),
+        session("b", { title: "Other" }),
+      ]);
+      await user.click(row("Open"));
+      expect(markRead).toHaveBeenCalledWith("a");
+      await waitFor(() => expect(unread("Open")).toBe(false));
+      act(() =>
+        source.put({
+          sessions: [session("b", { title: "Other", unread: true })],
+        }),
+      );
+      act(() => void source.write("b", { id: "u", kind: "user", text: "Hello", time: Date.now() }));
+      act(() => {
+        fireEvent.focus(window);
+      });
+      expect(markSeen).not.toHaveBeenCalled();
+      expect(unread("Other")).toBe(true);
+    });
+
+    test("a shown session that becomes unread or gets an item is marked seen only with focus, and a mark the user made stays", async () => {
+      const { user, source, markSeen } = start([session("a", { title: "Shown" }), session("b")]);
+      await user.click(row("Shown"));
+      expect(markSeen).not.toHaveBeenCalled();
+      act(() => source.put({ sessions: [session("a", { title: "Shown", unread: true })] }));
+      expect(markSeen).toHaveBeenCalledWith("a");
+      await waitFor(() => expect(unread("Shown")).toBe(false));
+      markSeen.mockClear();
+      focused = false;
+      act(() => source.put({ sessions: [session("a", { title: "Shown", unread: true })] }));
+      expect(markSeen).not.toHaveBeenCalled();
+      expect(unread("Shown")).toBe(true);
+      focused = true;
+      act(() => {
+        fireEvent.focus(window);
+      });
+      expect(markSeen).toHaveBeenCalledWith("a");
+      await waitFor(() => expect(unread("Shown")).toBe(false));
+      markSeen.mockClear();
+      focused = false;
+      act(() => source.put({ sessions: [session("a", { title: "Shown", unread: true })] }));
+      act(() => void source.write("a", { id: "u", kind: "user", text: "Hello", time: Date.now() }));
+      expect(markSeen).not.toHaveBeenCalled();
+      expect(unread("Shown")).toBe(true);
+      focused = true;
+      act(() => void source.write("a", { id: "v", kind: "user", text: "Again", time: Date.now() }));
+      expect(markSeen).toHaveBeenCalledWith("a");
+      await waitFor(() => expect(unread("Shown")).toBe(false));
+      await act(async () => {
+        await source.markUnread("a");
+      });
+      act(() => {
+        fireEvent.focus(window);
+      });
+      await act(async () => {});
+      expect(unread("Shown")).toBe(true);
+    });
+  });
+
+  describe("read marks on the server's data", () => {
+    const marks = (fake: FakeServer) =>
+      fake.requests.flatMap((r) => (r.method === "sessions.markRead" ? [r.params] : []));
+
+    async function startLive(sessions: Array<[id: string, title: string, data?: object]>) {
+      const { fake, source } = await liveSource({
+        entities: sessions.map(([id, title, data]) => sessionEntity(id, 1, { title, ...data })),
+      });
+      return { ...renderApp({ source }), source, fake };
+    }
+
+    const startOver = (fake: FakeServer, connection: number, seq: number, epoch = "t1") =>
+      act(async () => {
+        fake.replyTo(
+          "timeline.subscribe",
+          result({ epoch, seq, reset: true, older: false, items: [] }, connection),
+        );
+        await flush();
+      });
+
+    test("going back to a session that became unread marks it once its timeline has loaded, and leaving it stops following its timeline", async () => {
+      const { user, fake } = await startLive([
+        ["a", "First"],
+        ["b", "Second"],
+      ]);
+      await user.click(row("First"));
+      await startOver(fake, 1, 10);
+      await user.click(row("Second"));
+      await startOver(fake, 1, 20);
+      act(() =>
+        fake.changed(1, "e1", 1, 2, [sessionEntity("a", 2, { title: "First", unread: true })]),
+      );
+      expect(marks(fake)).toEqual([]);
+      act(() => goBack());
+      expect(marks(fake)).toEqual([]);
+      await startOver(fake, 1, 11);
+      expect(marks(fake)).toEqual([{ session: "a", seq: 11 }]);
+      const unsubscribes = () =>
+        fake.waiting().filter((method) => method === "timeline.unsubscribe").length;
+      const before = unsubscribes();
+      act(() => goBack());
+      expect(unsubscribes()).toBe(before + 1);
+    });
+  });
+});
+
+describe("tool tabs", () => {
+  beforeEach(useFastClock);
+
+  const tabs = () =>
+    within(screen.getByRole("tablist", { name: "Tool tabs" }))
+      .getAllByRole("tab")
+      .map((tab) => tab.textContent);
+  const selected = () =>
+    screen.getAllByRole("tab").find((tab) => tab.getAttribute("aria-selected") === "true")
+      ?.textContent;
+
+  async function start() {
+    const app = startGit();
+    await openSession("s1");
+    await showGitTab();
+    return app;
+  }
+
+  async function setWidth(width: number) {
+    await act(async () => {
+      window.innerWidth = width;
+      window.dispatchEvent(new Event("resize"));
+    });
+  }
+
+  test("a tab opens from + with its letter, and each session keeps its own tabs and width", async () => {
+    const { user } = await start();
+    const tools = () => screen.getByRole("complementary", { name: "Tools" });
+    const resize = (key: string) =>
+      fireEvent.keyDown(screen.getByRole("separator", { name: "Resize tools pane" }), { key });
+    resize("ArrowLeft");
+    const widened = tools().style.width;
+    expect(widened).not.toBe("480px");
+    expect(tabs()).toEqual(["Git"]);
+    await user.click(screen.getByRole("button", { name: "Open a tab" }));
+    await screen.findByRole("menuitem", { name: /Changes/ });
+    await user.keyboard("c");
+    expect(tabs()).toEqual(["Git", "Changes"]);
+    expect(selected()).toBe("Changes");
+    await openSession("s2");
+    expect(screen.queryByRole("tab")).toBeNull();
+    resize("ArrowRight");
+    await openSession("s1");
+    expect(tabs()).toEqual(["Git", "Changes"]);
+    expect(selected()).toBe("Changes");
+    expect(tools().style.width).toBe(widened);
+  });
+
+  test("a tab opens by a command, and closing the one that shows leads to another", async () => {
+    const { user } = await start();
+    await act(async () => showToolsTab("changes"));
+    await act(async () => showToolsTab("files"));
+    expect(selected()).toBe("Files");
+    await user.click(screen.getByRole("button", { name: "Close Files" }));
+    expect(tabs()).toEqual(["Git", "Changes"]);
+    expect(selected()).toBe("Changes");
+    await user.click(screen.getByRole("button", { name: "Close Git" }));
+    expect(tabs()).toEqual(["Changes"]);
+    expect(selected()).toBe("Changes");
+  });
+
+  test("Make wide hides the conversation until the same button or Esc", async () => {
+    const { user } = await start();
+    const main = () => screen.getByRole("main", { hidden: true });
+    await user.click(screen.getByRole("button", { name: "Make wide" }));
+    expect(main().hasAttribute("inert")).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Show the conversation" }));
+    expect(main().hasAttribute("inert")).toBe(false);
+    await user.click(screen.getByRole("button", { name: "Make wide" }));
+    await user.keyboard("{Escape}");
+    expect(main().hasAttribute("inert")).toBe(false);
+  });
+
+  test("the panel of a session starts with a list, where a letter opens a tab, and comes back when the last tab closes", async () => {
+    const { user } = startGit();
+    await openSession("s1");
+    await user.click(screen.getByRole("button", { name: "Tools pane" }));
+    const list = () => screen.queryByRole("group", { name: "Open beside the session" });
+    expect(
+      within(list()!)
+        .getAllByRole("button")
+        .map((entry) => entry.textContent),
+    ).toEqual(["ChangesC", "GitG", "PRsP", "FilesF", "BrowserB", "SubagentsS", "Side chatA"]);
+    expect(screen.queryByRole("button", { name: "Open a tab" })).toBeNull();
+    await user.keyboard("f");
+    expect(tabs()).toEqual(["Files"]);
+    expect(list()).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Close Files" }));
+    expect(list()).toBeTruthy();
+    await act(async () => showToolsTab("changes"));
+    expect(tabs()).toEqual(["Changes"]);
+  });
+
+  test("Git and PRs are greyed out with the reason where there is no repository", async () => {
+    const { user } = startGit({
+      repositories: { s1: null as never, s2: null as never },
+      sessions: [session("s1"), session("s2")],
+    });
+    await openSession("s1");
+    await user.click(screen.getByRole("button", { name: "Tools pane" }));
+    const git = await screen.findByRole("button", { name: /^Git/ });
+    await act(async () => {});
+    expect(git.getAttribute("title")).toBe("No Git repository in this folder");
+    expect(git.getAttribute("aria-disabled")).toBe("true");
+    git.focus();
+    await user.keyboard("p");
+    expect(screen.queryByRole("tab")).toBeNull();
+    await showGitTab();
+    const tab = screen.getByRole("tab", { name: "Git" });
+    expect(tab.hasAttribute("data-disabled")).toBe(true);
+    expect(tab.getAttribute("title")).toBe("No Git repository in this folder");
+  });
+
+  test("in a narrow window the pane lies over the conversation: Escape closes a menu first, then the pane, and focus returns to its button", async () => {
+    const { user } = await start();
+    const width = window.innerWidth;
+    await setWidth(900);
+    const pane = () => screen.queryByRole("complementary", { name: "Tools" });
+    expect(
+      pane()!.parentElement!.contains(screen.getByRole("separator", { name: "Resize tools pane" })),
+    ).toBe(true);
+    await user.click(screen.getByRole("button", { name: "Open a tab" }));
+    await screen.findByRole("menu");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(pane()).toBeTruthy();
+    await user.keyboard("{Escape}");
+    expect(pane()).toBeNull();
+    const toggle = () => screen.getByRole("button", { name: "Tools pane" });
+    toggle().focus();
+    await user.keyboard("{Enter}");
+    expect(document.activeElement?.getAttribute("role")).toBe("tab");
+    expect(pane()!.contains(document.activeElement)).toBe(true);
+    await user.keyboard("{Escape}");
+    expect(pane()).toBeNull();
+    expect(document.activeElement).toBe(toggle());
+    await user.keyboard("{Enter}");
+    await act(async () => fireEvent.click(document.querySelector<HTMLElement>("[data-scrim]")!));
+    expect(pane()).toBeNull();
+    expect(document.querySelector("[data-scrim]")).toBeNull();
+    expect(document.activeElement).toBe(toggle());
+    await setWidth(width);
+  });
+
+  test("a tab moves to the place of another, either way", () => {
+    for (const tab of ["git", "changes", "files"] as const) openToolTab("a", tab);
+    moveToolTab("a", "files", "changes");
+    expect(arrangementFor("a").open).toEqual(["git", "files", "changes"]);
+    moveToolTab("a", "git", "changes");
+    expect(arrangementFor("a").open).toEqual(["files", "changes", "git"]);
+  });
+
+  test("what is open and the width survive a restart, and bad storage and that of an earlier version read as nothing open", () => {
+    openToolTab("a", "git");
+    openToolTab("a", "files");
+    closeToolTab("a", "files");
+    setToolsWidthFor("a", 512.4);
+    resetToolTabs();
+    expect(arrangementFor("a")).toEqual({ open: ["git"], width: 512 });
+    openToolTab("a", "browser");
+    resetToolTabs();
+    expect(arrangementFor("a").selected).toBe("browser");
+    localStorage.setItem("whaleshark.toolTabs", "{not json");
+    resetToolTabs();
+    expect(arrangementFor("a").open).toEqual([]);
+    localStorage.setItem(
+      "whaleshark.toolTabs",
+      JSON.stringify({
+        a: { tabs: ["git", "nope", "git"], selected: "files" },
+        b: { open: ["git", "files"], width: 400 },
+      }),
+    );
+    resetToolTabs();
+    expect(arrangementFor("a")).toEqual({ open: ["git"] });
+    expect(arrangementFor("b")).toEqual({ open: [], width: 400 });
+  });
+});

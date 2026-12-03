@@ -1,0 +1,82 @@
+# The same settings everywhere
+
+When you change how Whaleshark looks or works on one device, your other devices follow. You do not
+need an account for it. Each of your computers with a server keeps a copy of your settings, and
+the desktop app and the phone app bring the copies together whenever they are connected. A phone alone
+is enough: connect it to two computers, and both have the same settings.
+
+Someone who only ever used one computer sees no difference.
+
+## What is the same everywhere
+
+- The colours, the font and the code font.
+- What the sidebar shows, and in which order.
+- What the app asks before it does it.
+- How dictation, voice conversations and **Read aloud** work, and which computer does the work.
+- Your starred models, your saved prompts, and your personal word list for dictation.
+- The agent and model for new sessions, and which models each agent shows.
+- The names of your [folders](get-started.md#one-folder-on-several-computers), and whether their
+  sessions start in a worktree.
+- How branches are named, and when worktrees are cleaned up.
+- The list of [your computers](your-computers-everywhere.md).
+- Which computer is [the hub](hub.md). Each device asks you before it uses one that you chose elsewhere.
+- Your own prices, the suggested next message, and what happens when a limit stops an agent.
+- Whether servers [update by themselves](connect-your-phone.md#updates-of-the-server).
+
+If you change the same setting on two devices, the later change counts. You can change settings
+without a connection. They go out the next time the app connects.
+Lists are joined: a word you add on one device and a word you add on another are both there.
+
+The first time you dictate after another device changed where your speech goes, the line over the
+message box says where it goes now.
+
+## What stays on each device
+
+- Sizes: the zoom, the text sizes and the width of each part of the window.
+- The code font of the phone, which has fonts of its own, and whether it shows **Usage**.
+- The microphone, the dictation shortcut and the voices that belong to the device.
+- Notifications.
+- Which computers a folder is still to be added to.
+- Which computers it is connected to, and which of the others it hides.
+
+Passwords, keys and tokens are never copied from one computer to another.
+
+Settings that belong to a computer itself stay with that computer: its name, its worktree folder, and
+everything that decides what an agent may do there.
+
+## A setting for one computer only
+
+At the top of a page in **Settings**, choose one connection instead of **All connections**, or on
+the phone one computer instead of **All computers**. What you change then is for that computer only,
+and the setting says **Only on this computer**. Changes for all computers leave it alone. **Use the
+shared value** makes it the same as on the others again.
+
+On an agent's page and for prices, **Keep for this computer only** does the same.
+
+When an agent changes one of these settings, it does so for its own computer only.
+
+## The first time
+
+If a device had settings of its own, and some of them changed when it met the others, a short notice says
+so. **Undo** brings back what you had on this device and switches sharing off there.
+
+The same goes for a computer whose settings were different. The later change counts, and where that is
+not known, the computer you connected to first. **Undo** lets that computer keep what it had.
+
+## Switch it off
+
+Open **Settings**, then **General**, or **Connections** on the phone, and switch off **Same settings
+on all my devices**. This device keeps the settings it has. It sends no more changes and takes none.
+
+## See if it works
+
+**Settings**, then **Connections**, shows a line at a computer when you need to do something:
+
+- **The server there is too old:** press **Update** there.
+- **The clocks are more than a day apart:** set the right date and time on both computers.
+
+The details of a computer there, or its own page on the phone, say when its settings were last the same
+as here.
+
+A setting can name a computer that this device does not know. It then says **Not connected here**. Add
+the connection, or choose another computer.

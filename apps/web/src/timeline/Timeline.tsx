@@ -1,0 +1,814 @@
+import { goOnFeature, installDeviceToolsName, type SessionLinks } from "@whaleshark/protocol";
+import { AgentToolsProgress } from "../devices";
+import { PageHeader } from "../shell";
+import { PicturesSession } from "../pictures";
+import { ReadingSession, ReadingFollower } from "../read-aloud";
+import { useCapabilities } from "../new-session";
+import { useModelList } from "../new-session/models";
+import { GuestEye } from "../guests";
+import { MessageActionsContext, useMessageActions, WentBack } from "../going-back";
+import { canHaveSideChat } from "../side-chat";
+import { askInSideChat, machineOf, useAsk, type Excerpt } from "../composer";
+import { joinRequests } from "./joined-requests";
+import { readerRows, turnNames, withRequest } from "./reader";
+import { ReaderItems, useReader } from "./ReaderControls";
+import { Jobs } from "./Jobs";
+import { ClockAhead, clockAhead } from "./Jobs";
+import { SendAgainProvider, sendAgain } from "./send-again";
+import { createMotion } from "./motion";
+import { SessionAgentProvider } from "./session-agent";
+import { SessionFolderProvider, useSessionFolder } from "./session-folder";
+import { useWaitingStepsOf, WaitingStepsProvider } from "./waiting";
+import { LoaderCircle } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from "react";
+import { flushSync } from "react-dom";
+import { waitingTogether } from "../requests";
+import { arrivedAt, useConnection, useShownPlace, useSource, type Session } from "../sessions";
+import { SubagentStopContext } from "./SubagentLine";
+import { distanceFromEnd, nextFollowing, type FollowInput } from "./follow";
+import { KeepInPlaceContext, ScrollRootContext } from "../ui/keep-in-place";
+import { WorkingIndicator } from "./Items";
+import { createRowKeeper } from "./keep-rows";
+import { MessageList, MessageListItem, ownMessages } from "./MessageList";
+import { WayButtons } from "./WayButtons";
+import { RequestButton } from "./RequestButton";
+import { SendingMessages, useSendingMessages } from "./SendingMessages";
+import { openedPulls, withPulls } from "./opened-pulls";
+import { PullsReader } from "./OpenedPulls";
+import { createRowGrouper, type RowGroup } from "./row-groups";
+import { hasCard, RowGroupView } from "./RowGroupView";
+import { AskContext } from "./selection";
+import {
+  firstRow,
+  lastRow,
+  nextRow,
+  previousRow,
+  rowBelow,
+  rowsBetween,
+  rowsOf,
+} from "./rows-on-page";
+import { SelectionBar } from "./SelectionBar";
+import { foldEarlier, groupNews } from "./news";
+import { groupWork, itemsOf, type StepRow } from "./work";
+import { useFeed, useSubagentStop } from "./use-feed";
+import type { TimelineItem } from "./model";
+
+const intentWindow = 250;
+const targetShownMs = 2000;
+const targetMargin = 48;
+const requestMargin = 16;
+const screensAhead = 5;
+
+function useToday() {
+  const today = new Date().setHours(0, 0, 0, 0);
+  const [, refresh] = useReducer((tick: number) => tick + 1, 0);
+  useEffect(() => {
+    const tomorrow = new Date(today);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    const timer = setTimeout(refresh, Math.max(0, tomorrow.getTime() - Date.now()));
+    return () => clearTimeout(timer);
+  }, [today]);
+  return today;
+}
+
+/*
+  Scrolling with the pointer over a visual reaches the conversation without its wheel or touch
+  events, which only the visual's own document sees.
+*/
+const pointerOnVisual = (scroller: HTMLElement) => scroller.querySelector("webview:hover") !== null;
+
+const bodyOf = (entry: HTMLElement) => entry.querySelector<HTMLElement>("[data-body]") ?? entry;
+
+const isEntry = (child: Element | null | undefined): child is HTMLElement =>
+  child instanceof HTMLElement && child.hasAttribute("data-seq");
+
+/** The entry at `child`, or else the first one after it. */
+function entryFrom(child: Element | null | undefined) {
+  while (child && !isEntry(child)) child = nextRow(child);
+  return child;
+}
+
+function entryAt(column: HTMLElement | null, seq: number) {
+  let child = lastRow(column);
+  while (child && child.getAttribute("data-seq") !== String(seq)) child = previousRow(child);
+  return isEntry(child) ? child : null;
+}
+
+/** The entry that shows the item at `seq`: its own, or else the last one that starts before it. */
+function seqShown(column: HTMLElement | null, seq: number) {
+  let shown: number | undefined;
+  for (const child of rowsOf(column)) {
+    if (!isEntry(child)) continue;
+    const own = Number(child.dataset.seq);
+    if (own > seq) return shown ?? own;
+    shown = own;
+  }
+  return shown;
+}
+
+const writingIn = (target: EventTarget | null) =>
+  target instanceof Element && target.closest("input, textarea, [role=radio]") !== null;
+
+const requestCardIn = (scroller: HTMLElement) =>
+  scroller.querySelector<HTMLElement>("[data-request-card]");
+
+/** Which way the request is answered, when its choices are not in view. */
+function wayToRequest(scroller: HTMLElement): "up" | "down" | null {
+  const card = requestCardIn(scroller);
+  if (!card) return null;
+  const actions = card.querySelector("[data-card-actions]")?.getBoundingClientRect();
+  const choices = actions?.height ? actions : card.getBoundingClientRect();
+  const view = scroller.getBoundingClientRect();
+  if (choices.top < view.top - 1) return "up";
+  return choices.bottom > view.bottom + 1 ? "down" : null;
+}
+
+const awayKeys = new Set(["ArrowUp", "PageUp", "Home"]);
+const scrollKeys = new Set(["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "]);
+
+export interface TimelineHandle {
+  /** Goes to the end at once, and follows it. */
+  followEnd(): void;
+}
+
+export function Timeline({
+  session,
+  handle,
+  beside,
+  foldsEarlier = false,
+}: {
+  session: Session;
+  handle?: Ref<TimelineHandle>;
+  /** Stands over the end of the conversation. */
+  beside?: ReactNode;
+  /** Shows the days before today as one line that opens. */
+  foldsEarlier?: boolean;
+}) {
+  const [messagesOpen, setMessagesOpen] = useState(false);
+  const folder = useSessionFolder(session);
+  const agent = useMemo(
+    () => ({ id: session.agent, name: session.agentName }),
+    [session.agent, session.agentName],
+  );
+  const { view, feed, said, loadOlder, loadTo } = useFeed(session.id);
+  const stop = useSubagentStop(session, feed, view.reloads);
+  const { items: all, loaded } = view.timeline;
+  const now = useToday();
+  const [earlierShown, setEarlierShown] = useState(false);
+  const fold = useMemo(
+    () =>
+      foldsEarlier && !earlierShown && loaded
+        ? foldEarlier(all, now, view.timeline.hasOlder)
+        : null,
+    [foldsEarlier, earlierShown, loaded, all, now, view.timeline.hasOlder],
+  );
+  const items = useMemo(() => (fold ? all.slice(fold.from) : all), [all, fold]);
+  const reader = useReader(session.id);
+  const source = useSource();
+  const connection = useConnection();
+  const ask = useAsk(session);
+  const capabilities = useCapabilities(source, session.agent);
+  const askAside =
+    ask && canHaveSideChat(session, capabilities)
+      ? (excerpt: Excerpt) => askInSideChat(source, session, excerpt)
+      : undefined;
+  const canGoOn =
+    connection.source === "sample" ||
+    (connection.state.state === "connected" && connection.state.features.includes(goOnFeature));
+  const again = useMemo(
+    () =>
+      sendAgain(
+        source,
+        {
+          id: session.id,
+          project: session.project,
+          archivedAt: session.archivedAt,
+          limitWait: session.limitWait,
+        },
+        items,
+        canGoOn,
+      ),
+    [source, session.id, session.project, session.archivedAt, session.limitWait, items, canGoOn],
+  );
+  const active = session.state === "working" || session.state === "needs-you";
+  const { list: models } = useModelList(source, session.agent, false);
+  const names = useMemo(() => turnNames(models), [models]);
+  const request = session.state === "needs-you" ? session.request : null;
+  const requestSeq = request?.seq;
+  const requestId = request?.id;
+  const together = useMemo(
+    () =>
+      requestId === undefined
+        ? undefined
+        : waitingTogether(
+            items.filter((item) => item.kind === "request"),
+            requestId,
+          ),
+    [items, requestId],
+  );
+  const rows = useMemo(
+    () =>
+      withRequest(
+        readerRows(joinRequests(items, together ?? []), reader.mode, active, names),
+        requestSeq,
+      ),
+    [items, together, reader.mode, active, names, requestSeq],
+  );
+  const [toggled, setToggled] = useState<ReadonlyMap<string, boolean>>(new Map());
+  const [keepRows] = useState(createRowKeeper);
+  const shown = useMemo(
+    () => keepRows(reader.mode === "Balanced" ? groupNews(groupWork(rows)) : rows),
+    [keepRows, reader.mode, rows],
+  );
+  const pulls = useMemo(() => (session.links ? openedPulls(items) : []), [session.links, items]);
+  const [links, setLinks] = useState<SessionLinks | null>(null);
+  const [groupRows] = useState(createRowGrouper);
+  const groups = useMemo(() => groupRows(withPulls(shown, pulls)), [groupRows, shown, pulls]);
+  const waiting = useWaitingStepsOf(items);
+  const asking = rows.find((row) => row.kind === "request")?.item;
+  const known =
+    asking?.kind === "request" && asking.request === request?.id ? asking.details : undefined;
+  const working = session.state === "working" || session.hold !== null;
+  const sending = useSendingMessages(session.id, machineOf(connection), items);
+  const empty = loaded && rows.length === 0 && !view.loadingOlder && sending.length === 0;
+
+  const scroller = useRef<HTMLElement>(null);
+  const reading = useMemo(
+    () => ({ session: session.id, machine: session.machine }),
+    [session.id, session.machine],
+  );
+  const [scrollRoot, setScrollRoot] = useState<HTMLElement | null>(null);
+  const scrollerRef = useCallback((element: HTMLElement | null) => {
+    scroller.current = element;
+    setScrollRoot(element);
+  }, []);
+  const content = useRef<HTMLDivElement>(null);
+  const following = useRef(true);
+  const [followingShown, setFollowingShown] = useState(true);
+  const [endInView, setEndInView] = useState(true);
+  const endShown = useRef(true);
+  const [requestWay, setRequestWay] = useState<"up" | "down" | null>(null);
+  const asks = requestSeq !== undefined;
+  const noteView = useCallback(
+    (element: HTMLElement) => {
+      setRequestWay(asks ? wayToRequest(element) : null);
+      const inView = distanceFromEnd(element) < 1;
+      if (inView === endShown.current) return;
+      endShown.current = inView;
+      setEndInView(inView);
+    },
+    [asks],
+  );
+  const [newestAtStop, setNewestAtStop] = useState<number | null>(null);
+  const newest = items.at(-1)?.seq ?? 0;
+  const newestRef = useRef(newest);
+  const anchor = useRef<{ seq: number; offset: number } | null>(null);
+  const lastTop = useRef(0);
+  const intentUntil = useRef(0);
+  const dragging = useRef(false);
+
+  const follow = useCallback((input: FollowInput) => {
+    const next = nextFollowing(following.current, input);
+    if (next === following.current) return;
+    following.current = next;
+    setFollowingShown(next);
+    setNewestAtStop(next ? null : newestRef.current);
+  }, []);
+
+  const leaveEnd = useCallback(() => follow({ kind: "user-away" }), [follow]);
+
+  const [motion] = useState(() => createMotion(rowsBetween));
+  /** Where an entry has its place on the screen, also while it still moves there. */
+  const topOf = useCallback(
+    (entry: HTMLElement) => bodyOf(entry).getBoundingClientRect().top - motion.offsetOf(entry),
+    [motion],
+  );
+
+  const own = useMemo(
+    () => ({
+      seqs: ownMessages(items).map((item) => item.seq),
+      notLoaded: !fold && view.timeline.hasOlder && !items.some((item) => item.kind === "user"),
+    }),
+    [items, fold, view.timeline.hasOlder],
+  );
+  const ownRef = useRef(own);
+  useLayoutEffect(() => {
+    ownRef.current = own;
+  }, [own]);
+  const [ownAbove, setOwnAbove] = useState<number | "not-loaded" | null>(null);
+  const recordAnchor = useCallback(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const top = element.getBoundingClientRect().top;
+    const row = rowBelow(content.current, top);
+    const cut = entryFrom(row);
+    const firstSeq = cut ? Number(cut.dataset.seq) : Infinity;
+    const { seqs, notLoaded } = ownRef.current;
+    const bottom = top + element.clientHeight;
+    const last = entryFrom(rowBelow(content.current, bottom));
+    const inView = (seq: number) =>
+      seq >= firstSeq &&
+      (!last ||
+        seq < Number(last.dataset.seq) ||
+        (seq === Number(last.dataset.seq) && topOf(last) < bottom));
+    setOwnAbove(
+      !row || seqs.some(inView)
+        ? null
+        : (seqs.find((seq) => seq < firstSeq) ?? (notLoaded ? "not-loaded" : null)),
+    );
+    const next = entryFrom(cut && nextRow(cut));
+    // A visual that starts above the view may change its height, so what comes after it is kept.
+    const first =
+      cut &&
+      next &&
+      cut.querySelector("[data-visual]") &&
+      !cut.contains(document.activeElement) &&
+      cut.getBoundingClientRect().top < top &&
+      next.getBoundingClientRect().top < top + element.clientHeight
+        ? next
+        : cut;
+    anchor.current = first ? { seq: Number(first.dataset.seq), offset: topOf(first) - top } : null;
+  }, [topOf]);
+
+  const loadIfNearTop = useCallback(() => {
+    const element = scroller.current;
+    const oldest = entryFrom(firstRow(content.current));
+    if (!element || fold) return;
+    if (!oldest) {
+      if (items.length) loadOlder();
+      return;
+    }
+    const fromTop = oldest.getBoundingClientRect().top - element.getBoundingClientRect().top;
+    const ahead = following.current ? 1 : screensAhead;
+    if (fromTop > -element.clientHeight * ahead) loadOlder();
+  }, [loadOlder, items.length, fold]);
+
+  /** `scrolled` is how far the view scrolled since the anchor was taken. */
+  const restoreAnchor = useCallback(
+    (element: HTMLElement, scrolled = 0) => {
+      if (!anchor.current) return;
+      const { seq, offset } = anchor.current;
+      const entry = entryAt(content.current, seq);
+      if (!entry) return;
+      const moved = topOf(entry) - element.getBoundingClientRect().top - offset + scrolled;
+      if (Math.abs(moved) >= 0.5) element.scrollTop += moved;
+    },
+    [topOf],
+  );
+
+  const settle = useCallback(() => {
+    const element = scroller.current;
+    if (!element) return;
+    if (following.current) {
+      element.scrollTop = element.scrollHeight;
+    } else {
+      const scrolled = element.scrollTop - lastTop.current;
+      const cutShort = scrolled < 0 && distanceFromEnd(element) < 1;
+      restoreAnchor(element, cutShort ? 0 : scrolled);
+    }
+    lastTop.current = element.scrollTop;
+    noteView(element);
+    recordAnchor();
+    loadIfNearTop();
+  }, [recordAnchor, restoreAnchor, loadIfNearTop, noteView]);
+
+  const keepInPlace = useCallback(
+    (change: () => void) => {
+      const element = scroller.current;
+      if (!element) {
+        change();
+        return;
+      }
+      const view = element.getBoundingClientRect();
+      const before = motion.before(content.current, view);
+      recordAnchor();
+      flushSync(change);
+      restoreAnchor(element);
+      if (following.current) {
+        if (distanceFromEnd(element) > 0) follow({ kind: "user-away" });
+        else element.scrollTop = element.scrollHeight;
+      }
+      lastTop.current = element.scrollTop;
+      noteView(element);
+      recordAnchor();
+      if (before) motion.after(content.current, view, before);
+    },
+    [recordAnchor, restoreAnchor, follow, noteView, motion],
+  );
+
+  const toggleWork = useCallback(
+    (steps: readonly StepRow[], open: boolean) =>
+      keepInPlace(() =>
+        setToggled((map) => {
+          const next = new Map(map);
+          for (const { id } of steps.flatMap(itemsOf)) next.set(id, open);
+          return next;
+        }),
+      ),
+    [keepInPlace],
+  );
+
+  useLayoutEffect(() => {
+    newestRef.current = newest;
+  }, [newest]);
+
+  useLayoutEffect(() => {
+    if (view.reloads > 0) follow({ kind: "jump" });
+  }, [view.reloads, follow]);
+
+  const sent = items.findLast((item) => item.kind === "user")?.seq;
+  const sentBefore = useRef<number | null>(null);
+  const wasSending = useRef(false);
+  useLayoutEffect(() => {
+    const top = lastTop.current;
+    settle();
+    const shownBefore = wasSending.current;
+    wasSending.current = sending.length > 0;
+    if (!loaded || shownBefore) return;
+    const before = sentBefore.current;
+    sentBefore.current = sent ?? 0;
+    const element = scroller.current;
+    const entry = sent !== undefined && entryAt(content.current, sent);
+    if (before === null || !entry || sent! <= before || !following.current || !element) return;
+    motion.rise(content.current, element.getBoundingClientRect(), entry, element.scrollTop - top);
+  }, [settle, rows, view.loadingOlder, working, loaded, sent, motion, sending.length]);
+
+  useEffect(() => {
+    const element = scroller.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => settle());
+    observer.observe(element);
+    if (content.current) observer.observe(content.current);
+    return () => observer.disconnect();
+  }, [settle, empty]);
+
+  useEffect(() => {
+    const element = scroller.current;
+    if (!element) return;
+    const intend = () => (intentUntil.current = performance.now() + intentWindow);
+    const away = () => {
+      if (element.scrollTop > 0) follow({ kind: "user-away" });
+    };
+    let touchY = 0;
+    const onWheel = (event: WheelEvent) => {
+      intend();
+      if (event.deltaY < 0) away();
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (!scrollKeys.has(event.key) || writingIn(event.target)) return;
+      intend();
+      if (awayKeys.has(event.key) || (event.key === " " && event.shiftKey)) away();
+    };
+    const onTouchStart = (event: TouchEvent) => {
+      touchY = event.touches[0]?.clientY ?? 0;
+      intend();
+    };
+    const onTouchMove = (event: TouchEvent) => {
+      intend();
+      const y = event.touches[0]?.clientY ?? touchY;
+      if (y > touchY) away();
+      touchY = y;
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      // Only a press on the scrollbar, which lies outside the client area.
+      if (event.target !== element || event.offsetX < element.clientWidth) return;
+      dragging.current = true;
+      away();
+    };
+    const onPointerUp = () => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      intend();
+      follow({
+        kind: "user-scroll",
+        previousTop: element.scrollTop,
+        top: element.scrollTop,
+        distanceFromEnd: distanceFromEnd(element),
+      });
+    };
+    const onScroll = () => {
+      const top = element.scrollTop;
+      if (
+        dragging.current ||
+        performance.now() < intentUntil.current ||
+        (top !== lastTop.current && pointerOnVisual(element))
+      ) {
+        follow({
+          kind: "user-scroll",
+          previousTop: lastTop.current,
+          top,
+          distanceFromEnd: distanceFromEnd(element),
+        });
+      }
+      lastTop.current = top;
+      noteView(element);
+      recordAnchor();
+      loadIfNearTop();
+    };
+    element.addEventListener("wheel", onWheel, { passive: true });
+    element.addEventListener("keydown", onKey);
+    element.addEventListener("touchstart", onTouchStart, { passive: true });
+    element.addEventListener("touchmove", onTouchMove, { passive: true });
+    element.addEventListener("pointerdown", onPointerDown);
+    window.addEventListener("pointerup", onPointerUp);
+    element.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      element.removeEventListener("wheel", onWheel);
+      element.removeEventListener("keydown", onKey);
+      element.removeEventListener("touchstart", onTouchStart);
+      element.removeEventListener("touchmove", onTouchMove);
+      element.removeEventListener("pointerdown", onPointerDown);
+      window.removeEventListener("pointerup", onPointerUp);
+      element.removeEventListener("scroll", onScroll);
+    };
+  }, [follow, recordAnchor, loadIfNearTop, noteView]);
+
+  const [target, setTarget] = useState<number | null>(null);
+  useEffect(() => {
+    if (target === null) return;
+    const timer = setTimeout(() => setTarget(null), targetShownMs);
+    return () => clearTimeout(timer);
+  }, [target]);
+  const scrollTo = (seq: number, margin: number) => {
+    const element = scroller.current;
+    const entry = entryAt(content.current, seq);
+    if (!element || !entry) return;
+    follow({ kind: "user-away" });
+    element.scrollTop +=
+      entry.getBoundingClientRect().top -
+      motion.offsetOf(entry) -
+      element.getBoundingClientRect().top -
+      margin;
+    if (distanceFromEnd(element) === 0) follow({ kind: "jump" });
+    lastTop.current = element.scrollTop;
+    noteView(element);
+    recordAnchor();
+  };
+  const goTo = (seq: number) => {
+    if (fold && items[0] && seq < items[0].seq) flushSync(() => setEarlierShown(true));
+    scrollTo(seq, targetMargin);
+    setTarget(seq);
+  };
+  const goToRequest = () => {
+    const element = scroller.current;
+    const card = element && requestCardIn(element);
+    if (requestSeq === undefined || !card) return;
+    const spare = element.getBoundingClientRect().height - card.getBoundingClientRect().height;
+    scrollTo(requestSeq, Math.min(requestMargin, spare));
+  };
+  const showRequest = () => {
+    goToRequest();
+    if (scroller.current) requestCardIn(scroller.current)?.focus({ preventScroll: true });
+  };
+  const place = useShownPlace(session.id);
+  const opened = useRef(false);
+  useLayoutEffect(() => {
+    const element = scroller.current;
+    if (!loaded || opened.current || !element) return;
+    opened.current = true;
+    if (!place && wayToRequest(element)) goToRequest();
+  });
+
+  const isPlaceFolded = !!place && !!fold && !!items[0] && place.seq < items[0].seq;
+  useLayoutEffect(() => {
+    if (isPlaceFolded) setEarlierShown(true);
+  }, [isPlaceFolded]);
+  const askedFrom = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!place || !loaded || view.loadingOlder) return;
+    if (isPlaceFolded) return;
+    const { from, hasOlder } = view.timeline;
+    if (hasOlder && from > place.seq && askedFrom.current !== from) {
+      askedFrom.current = from;
+      loadTo(place.seq);
+      return;
+    }
+    askedFrom.current = null;
+    arrivedAt(place);
+    const shownAt = seqShown(content.current, place.seq);
+    if (shownAt !== undefined) goTo(shownAt);
+  });
+
+  const seekingFrom = useRef<number | null>(null);
+  const seekOwn = () => {
+    seekingFrom.current = view.timeline.from;
+    loadOlder();
+  };
+  useLayoutEffect(() => {
+    if (seekingFrom.current === null || view.loadingOlder) return;
+    if (own.notLoaded && view.timeline.from !== seekingFrom.current) {
+      seekOwn();
+      return;
+    }
+    seekingFrom.current = null;
+    const newestOwn = own.seqs[0];
+    if (newestOwn !== undefined) goTo(newestOwn);
+  });
+
+  const jumpToLatest = () => {
+    const element = scroller.current;
+    follow({ kind: "jump" });
+    if (!element) return;
+    element.focus({ preventScroll: true });
+    const reduced = globalThis.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
+    if (!reduced && typeof element.scrollTo === "function") {
+      element.scrollTo({ top: element.scrollHeight, behavior: "smooth" });
+    } else {
+      element.scrollTop = element.scrollHeight;
+    }
+  };
+
+  useImperativeHandle(
+    handle,
+    () => ({
+      followEnd() {
+        follow({ kind: "jump" });
+        const element = scroller.current;
+        if (element) element.scrollTop = element.scrollHeight;
+      },
+    }),
+    [follow],
+  );
+
+  const machine = machineOf(connection);
+  const lastWritten = items.findLast(
+    (item) => item.kind === "user" && !item.from && !item.automatic,
+  )?.id;
+  const actions = useMessageActions(session, lastWritten);
+  const since = session.workingSince ?? items.findLast((item) => item.kind === "user")?.time;
+  const isInstallingTools = items.some(
+    (item) =>
+      item.kind === "tool" &&
+      item.status === "running" &&
+      item.tool.kind === "other" &&
+      item.tool.name.endsWith(installDeviceToolsName),
+  );
+  const endsInWork = shown.at(-1)?.kind === "work";
+  const endsInNews = shown.at(-1)?.kind === "news";
+  const busy =
+    reader.mode !== "Minimal" &&
+    items.some(
+      (item) =>
+        (item.kind === "tool" && item.status === "running") ||
+        ((item.kind === "agent" || item.kind === "thinking") && item.streaming),
+    );
+  const indicator =
+    session.hold || (working && (endsInNews || (!busy && !endsInWork))) ? (
+      <WorkingIndicator hold={session.hold} now={now} since={since} />
+    ) : null;
+  const dot = newestAtStop !== null && newest > newestAtStop;
+
+  const look = { mode: reader.mode, reasoning: reader.reasoning, now };
+
+  const last = shown.at(-1) ?? null;
+  const cards = { session, links, known, waiting: together };
+  const holds = (group: RowGroup, match: (item: TimelineItem) => boolean) =>
+    group.rows.some((row) => row.kind === "entry" && match(row.item));
+
+  function showGroup(group: RowGroup) {
+    return (
+      <RowGroupView
+        key={group.key}
+        group={group}
+        {...look}
+        cards={hasCard(group) ? cards : null}
+        newest={last && group.rows.includes(last) ? last : null}
+        target={target !== null && holds(group, (item) => item.seq === target) ? target : null}
+        written={
+          lastWritten !== undefined && holds(group, (item) => item.id === lastWritten)
+            ? lastWritten
+            : null
+        }
+        session={session.id}
+        machine={machine}
+        working={session.state === "working" && !session.hold}
+        since={since}
+        toggled={toggled}
+        onToggle={toggleWork}
+      />
+    );
+  }
+
+  return (
+    <div className="group relative flex min-h-0 flex-1 flex-col">
+      <PageHeader
+        menu={
+          <>
+            <ReaderItems {...reader} />
+            <MessageListItem onClick={() => setMessagesOpen(true)} />
+          </>
+        }
+      >
+        <MessageList
+          open={messagesOpen}
+          setOpen={setMessagesOpen}
+          timeline={view.timeline}
+          loading={view.loadingOlder}
+          loadOlder={loadOlder}
+          now={now}
+          onOpen={goTo}
+        />
+        <GuestEye session={session} />
+      </PageHeader>
+      {pulls.length > 0 && <PullsReader session={session} onRead={setLinks} />}
+      <WayButtons
+        toMessage={
+          ownAbove === null ? null : () => (ownAbove === "not-loaded" ? seekOwn() : goTo(ownAbove))
+        }
+        toEnd={followingShown || endInView ? null : jumpToLatest}
+        fresh={dot}
+      />
+      <section
+        ref={scrollerRef}
+        aria-label="Conversation"
+        tabIndex={0}
+        className="min-h-0 flex-1 overflow-y-auto outline-offset-[-2px] select-text [overflow-anchor:none] [scrollbar-gutter:stable_both-edges]"
+      >
+        {empty ? (
+          <div
+            key="empty"
+            className="flex h-full flex-col items-center justify-center gap-3 p-4 text-center"
+          >
+            <p className="text-muted">No messages yet</p>
+            <WentBack session={session} />
+            {indicator}
+          </div>
+        ) : (
+          <div
+            key="column"
+            ref={content}
+            data-column
+            className="conversation-column mx-auto flex min-h-full w-full min-w-0 flex-col gap-[16px] overflow-y-clip px-[16px] pt-4 pb-6 group-has-data-background:pb-12"
+          >
+            {fold ? (
+              <button
+                type="button"
+                className="-mx-1.5 min-h-7 w-fit rounded-row px-1.5 text-left text-small text-muted hover:bg-hover hover:text-primary"
+                onClick={() => keepInPlace(() => setEarlierShown(true))}
+              >
+                {fold.words}
+              </button>
+            ) : view.loadingOlder ? (
+              <p className="flex items-center justify-center gap-1.5 text-small text-muted">
+                <LoaderCircle aria-hidden className="size-3.5 shrink-0 animate-spin" />
+                Loading earlier messages
+              </p>
+            ) : null}
+            <ClockAhead value={clockAhead(connection)}>
+              <SessionAgentProvider value={agent}>
+                <SessionFolderProvider value={folder}>
+                  <KeepInPlaceContext.Provider value={keepInPlace}>
+                    <ScrollRootContext.Provider value={scrollRoot}>
+                      <AskContext.Provider value={ask}>
+                        <ReadingSession.Provider value={reading}>
+                          <PicturesSession.Provider value={session.id}>
+                            <SubagentStopContext.Provider value={stop}>
+                              <SendAgainProvider value={again}>
+                                <WaitingStepsProvider value={waiting}>
+                                  <MessageActionsContext.Provider value={actions}>
+                                    {groups.map(showGroup)}
+                                  </MessageActionsContext.Provider>
+                                </WaitingStepsProvider>
+                              </SendAgainProvider>
+                            </SubagentStopContext.Provider>
+                          </PicturesSession.Provider>
+                        </ReadingSession.Provider>
+                      </AskContext.Provider>
+                    </ScrollRootContext.Provider>
+                  </KeepInPlaceContext.Provider>
+                </SessionFolderProvider>
+              </SessionAgentProvider>
+            </ClockAhead>
+            <SendingMessages messages={sending} />
+            <WentBack session={session} />
+            {isInstallingTools && <AgentToolsProgress />}
+            {indicator}
+            <Jobs session={session.id} />
+          </div>
+        )}
+      </section>
+      <SelectionBar root={scrollRoot} ask={ask} askAside={askAside} />
+      {request && requestWay ? (
+        <RequestButton session={session} details={known} way={requestWay} onClick={showRequest} />
+      ) : null}
+      {beside}
+      <ReadingFollower scroller={scroller} session={session.id} leaveEnd={leaveEnd} />
+      <div aria-live="polite" className="sr-only">
+        {said.map((entry) => (
+          <p key={entry.key}>{entry.text}</p>
+        ))}
+      </div>
+    </div>
+  );
+}

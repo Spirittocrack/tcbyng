@@ -1,0 +1,599 @@
+/* 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh */
+@import "tailwindcss";
+@import "@fontsource-variable/geist";
+@import "@fontsource-variable/geist-mono";
+@import "@fontsource-variable/inter";
+@import "@fontsource-variable/jetbrains-mono";
+@import "./theme/tokens.css";
+
+@theme {
+  --color-*: initial;
+  --text-*: initial;
+  --font-*: initial;
+  --shadow-*: initial;
+  --inset-shadow-*: initial;
+  --drop-shadow-*: initial;
+  --text-shadow-*: initial;
+  --animate-*: initial;
+}
+
+@theme {
+  --animate-spin: spin 1s linear infinite;
+  --animate-breathe: breathe 2.4s ease-in-out infinite;
+  --animate-glide: glide 1.8s ease-in-out infinite alternate;
+
+  @keyframes glide {
+    to {
+      transform: translateX(200%);
+    }
+  }
+
+  @keyframes breathe {
+    50% {
+      opacity: 0.7;
+    }
+  }
+
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+}
+
+@theme inline {
+  --color-github-closed: var(--github-closed);
+  --color-github-merged: var(--github-merged);
+  --color-github-open: var(--github-open);
+  --color-window: var(--bg-window);
+  --color-sheet: var(--bg-sheet);
+  --color-fill: var(--fill);
+  --color-fill-strong: var(--bg-fill-strong);
+  --color-float: var(--bg-float);
+  --color-control: var(--control);
+  --color-control-hover: color-mix(in srgb, var(--control) 93%, var(--text-primary));
+  --color-control-chosen: light-dark(
+    var(--bg-sheet),
+    color-mix(in srgb, var(--control) 88%, var(--text-primary))
+  );
+  --color-hover: var(--hover);
+  --color-chosen: var(--chosen);
+
+  --color-line: var(--border-subtle);
+  --color-line-strong: var(--border-strong);
+
+  --color-primary: var(--text-primary);
+  --color-muted: var(--text-muted);
+  --color-subtle: var(--text-subtle);
+
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-fg: var(--accent-fg);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-border: var(--accent-border);
+
+  --color-appr-border: var(--status-appr-border);
+  --color-appr-badge: var(--status-appr-badge-bg);
+  --color-appr-badge-fg: var(--status-appr-badge-fg);
+  --color-mark: var(--mark);
+  --color-mark-fg: var(--mark-fg);
+  --color-highlight-icon: var(--highlight-icon);
+  --color-working: var(--status-working);
+  --color-done: var(--status-done);
+  --color-error: var(--status-error);
+
+  --color-diff-add: var(--diff-add-bg);
+  --color-diff-add-fg: var(--diff-add-fg);
+  --color-diff-del: var(--diff-del-bg);
+  --color-diff-del-fg: var(--diff-del-fg);
+  --color-diff-add-word: var(--diff-add-word);
+  --color-diff-del-word: var(--diff-del-word);
+  --color-diff-hunk: var(--diff-hunk-bg);
+  --color-diff-hunk-fg: var(--diff-hunk-fg);
+  --color-user-msg: var(--user-msg-bg);
+  --color-backdrop: var(--backdrop);
+  --color-syn-kw: var(--syn-kw);
+  --color-syn-fn: var(--syn-fn);
+  --color-syn-str: var(--syn-str);
+  --color-syn-type: var(--syn-type);
+  --color-syn-num: var(--syn-num);
+
+  --font-ui: var(--font-sans);
+  --font-code: var(--font-mono);
+  --font-code--font-feature-settings: "liga" 0, "calt" 0;
+  --default-font-family: var(--font-sans);
+  --default-mono-font-family: var(--font-mono);
+  --default-mono-font-feature-settings: "liga" 0, "calt" 0;
+
+  --spacing: calc(4px * var(--ui-scale));
+
+  --text-heading: calc(24px * var(--ui-scale));
+  --text-heading--line-height: 1.3;
+  --text-heading--font-weight: 600;
+  --text-title: calc(15px * var(--ui-scale));
+  --text-title--line-height: 1.35;
+  --text-title--font-weight: 600;
+  --text-prose: calc(var(--message-size) * var(--ui-scale));
+  --text-prose--line-height: 1.6;
+  --text-ui: calc(14px * var(--ui-scale));
+  --text-ui--line-height: 1.45;
+  --text-small: calc(12.5px * var(--ui-scale));
+  --text-small--line-height: 1.4;
+  --text-code: calc(var(--code-size) * var(--ui-scale));
+  --text-code--line-height: 1.55;
+  --text-meta: calc(11.5px * var(--ui-scale));
+  --text-meta--line-height: 1.35;
+  --text-micro: calc(11px * var(--ui-scale));
+  --text-micro--line-height: 1.3;
+  --text-micro--font-weight: 600;
+
+  --default-transition-duration: var(--motion-fast);
+  --default-transition-timing-function: ease-out;
+}
+
+@layer base {
+  :root,
+  .bg-sheet {
+    --fill: var(--bg-fill);
+    --control: var(--bg-fill);
+    --hover: var(--bg-fill);
+    --chosen: var(--bg-fill-strong);
+  }
+
+  .bg-window {
+    --fill: var(--bg-window-hover);
+    --control: light-dark(var(--bg-sheet), var(--bg-fill));
+    --hover: var(--bg-window-hover);
+    --chosen: light-dark(var(--bg-sheet), var(--bg-fill));
+  }
+
+  .bg-float,
+  .floating-layer {
+    --fill: light-dark(var(--bg-fill), var(--bg-fill-strong));
+    --control: light-dark(var(--bg-fill), var(--bg-fill-strong));
+    --hover: var(--bg-fill-strong);
+    --chosen: var(--bg-fill-strong);
+  }
+
+  .bg-fill,
+  .bg-user-msg {
+    --control: light-dark(
+      var(--bg-fill-strong),
+      color-mix(in srgb, var(--fill) 92%, var(--text-primary))
+    );
+    --hover: var(--control);
+    --chosen: var(--control);
+  }
+}
+
+@layer base {
+  html {
+    font-family: var(--font-sans);
+    font-variant-numeric: tabular-nums;
+    color: var(--text-primary);
+    background-color: var(--bg-window);
+  }
+
+  body {
+    font-size: var(--text-ui);
+    line-height: var(--text-ui--line-height);
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    font-family: var(--font-mono);
+    font-variant-ligatures: none;
+  }
+
+  :focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+}
+
+#root {
+  isolation: isolate;
+}
+
+.font-code {
+  font-variant-ligatures: none;
+}
+
+.session-item {
+  content-visibility: auto;
+  contain-intrinsic-size: auto calc(var(--spacing) * 13.5);
+  overflow-clip-margin: 6px;
+  anchor-scope: --session-title;
+}
+
+.session-title {
+  anchor-name: --session-title;
+}
+
+.after-session-title {
+  inset-inline-end: calc(var(--spacing) * 20);
+
+  @supports (anchor-name: --a) {
+    inset-inline: anchor(--session-title end) auto;
+  }
+}
+
+@container (height < 340px) {
+  .session-lists {
+    display: block;
+    overflow: hidden auto;
+  }
+
+  .session-lists > :first-child,
+  .session-lists > :first-child > [data-viewport],
+  .session-lists > [data-drawers],
+  .session-lists [data-drawer-panel] {
+    height: auto;
+    max-height: none;
+    overflow: visible !important;
+  }
+}
+
+.session-card:has(.quick-actions):is(:hover, :has(:focus-visible), [data-actions]) {
+  .quick-actions {
+    display: flex;
+  }
+  .row-marks {
+    visibility: hidden;
+    min-width: calc(var(--spacing) * 19);
+  }
+}
+
+@keyframes ultracode-shimmer {
+  to {
+    background-position: -200% 0;
+  }
+}
+
+@media (forced-colors: none) {
+  .ultracode-shimmer {
+    background: linear-gradient(
+        100deg,
+        var(--ultracode-1),
+        var(--ultracode-2),
+        var(--ultracode-3),
+        var(--ultracode-4),
+        var(--ultracode-5),
+        var(--ultracode-6),
+        var(--ultracode-1)
+      )
+      0 0 / 200% 100%;
+    background-clip: text;
+    color: transparent;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .ultracode-shimmer {
+      animation: ultracode-shimmer 4s linear infinite;
+    }
+  }
+}
+
+@utility box-row {
+  margin-inline: 0.75rem;
+  border: 1px solid var(--border-subtle);
+  border-bottom-width: 0;
+  padding: 0.375rem 0.75rem;
+  font-size: var(--text-small);
+
+  &:nth-child(1 of .box-row) {
+    border-radius: var(--radius-card) var(--radius-card) 0 0;
+  }
+}
+
+@utility composer-surface {
+  box-shadow:
+    0 1px 3px var(--composer-shadow-1),
+    0 4px 14px var(--composer-shadow-2);
+}
+
+@utility floating-layer {
+  border: 1px solid var(--border-subtle);
+  background-color: var(--bg-float);
+  color: var(--text-primary);
+  box-shadow: var(--shadow-float);
+  transform-origin: var(--transform-origin, center);
+  transition:
+    opacity var(--motion-fast) ease-out,
+    scale var(--motion-fast) ease-out;
+  outline: none;
+
+  &[data-starting-style],
+  &[data-ending-style] {
+    opacity: 0;
+    scale: 0.96;
+  }
+
+  &[data-instant] {
+    transition: none;
+  }
+}
+
+[data-timeline-reveal] {
+  transition:
+    opacity var(--motion-fast) ease-out,
+    translate var(--motion-fast) ease-out;
+
+  @starting-style {
+    opacity: 0.5;
+    translate: 0 calc(-0.75 * var(--spacing));
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .arriving-text {
+    animation: arrive 200ms ease-out;
+  }
+}
+
+@keyframes arrive {
+  from {
+    opacity: 0.2;
+  }
+}
+
+.work-step {
+  position: relative;
+  padding-inline-start: calc(var(--spacing) * 4);
+
+  &::before {
+    content: "";
+    position: absolute;
+    inset-block: calc(var(--spacing) * -0.5);
+    inset-inline-start: calc(var(--spacing) * 1);
+    width: 1px;
+    background-color: var(--border-subtle);
+  }
+}
+
+@utility conversation-column {
+  max-width: calc(700px + 32px);
+
+  @container (width >= 1340px) {
+    max-width: calc(860px + 32px);
+  }
+}
+
+@utility conversation-wide {
+  --conversation-wide: max(100%, min(1000px, 100cqw - 176px));
+  width: var(--conversation-wide);
+  margin-inline: calc((100% - var(--conversation-wide)) / 2);
+}
+
+@utility conversation-text {
+  & > * > [data-table] {
+    align-self: center;
+    width: max-content;
+    min-width: 100%;
+    max-width: max(100%, min(1000px, 100cqw - 176px));
+  }
+}
+
+.timeline-jump {
+  transition:
+    opacity var(--motion-panel) ease-out,
+    transform var(--motion-panel) ease-out,
+    scale var(--motion-fast) ease-out,
+    background-color var(--motion-fast) ease-out,
+    border-color var(--motion-fast) ease-out,
+    color var(--motion-fast) ease-out;
+
+  @starting-style {
+    opacity: 0.25;
+    transform: translateY(calc(1.5 * var(--spacing)));
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  &:has([data-new]) {
+    border-color: var(--accent-border);
+    color: var(--accent);
+  }
+
+  [data-new] {
+    transition:
+      opacity var(--motion-fast) ease-out,
+      scale var(--motion-fast) ease-out;
+
+    @starting-style {
+      opacity: 0.25;
+      scale: 0.5;
+    }
+  }
+}
+
+@container (width < 240px) or (960px <= width < 1120px) {
+  .timeline-jump {
+    width: calc(var(--spacing) * 7);
+    padding-inline: 0;
+  }
+
+  .timeline-jump [data-label] {
+    display: none;
+  }
+}
+
+@utility palette-layer {
+  --palette-top: min(140px, max(24px, 25dvh - 60px));
+  top: var(--palette-top);
+  left: 50%;
+  translate: -50% 0;
+  width: min(620px, 100vw - 48px);
+  max-height: calc(100dvh - var(--palette-top) - 24px);
+}
+
+@utility visual-cut {
+  mask-image: linear-gradient(to top, transparent, var(--text-primary) calc(var(--spacing) * 24));
+}
+
+@utility settings-layer {
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+  width: min(1280px, 100vw - 40px);
+  height: calc(90dvh - 40px);
+}
+
+@utility sheet {
+  overflow: hidden;
+  border: 1px solid light-dark(transparent, var(--border-subtle));
+  border-radius: var(--radius-sheet);
+}
+
+@utility no-drag {
+  -webkit-app-region: no-drag;
+}
+
+[data-drag-region] {
+  -webkit-app-region: drag;
+}
+
+[data-reading] {
+  border-radius: var(--radius-mark);
+  background-color: var(--accent-soft);
+  box-shadow: 0 0 0 4px var(--accent-soft);
+}
+
+[data-drag-region] :is(button, input, a, [role="separator"], [tabindex]) {
+  -webkit-app-region: no-drag;
+}
+
+:root[data-resizing] webview {
+  pointer-events: none;
+}
+
+:root[data-resizing="vertical"] * {
+  cursor: col-resize !important;
+  user-select: none;
+}
+
+:root[data-resizing="horizontal"] * {
+  cursor: row-resize !important;
+  user-select: none;
+}
+
+/*
+  Chromium and Safari draw arrow buttons on a scrollbar styled with the standard properties, and
+  ignore these pseudo-elements when those are set. Firefox has only the standard properties.
+*/
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background: var(--border-strong) content-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+}
+
+/*
+  Base UI's inline style element for hiding native scrollbars is turned off by
+  CSPProvider, because the content security policy allows no inline styles.
+*/
+.base-ui-disable-scrollbar {
+  scrollbar-width: none;
+}
+
+.base-ui-disable-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+.session-options :where(div):has(> [role="combobox"]) {
+  container-type: normal;
+  width: fit-content;
+  max-width: min(100%, 14rem);
+}
+
+.session-options [role="combobox"] {
+  gap: 0.25rem;
+  padding-inline: 0.375rem;
+  background: transparent;
+  border-color: transparent;
+}
+
+.session-options [role="combobox"]:is(:hover, [data-popup-open]) {
+  background: var(--color-hover);
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .action-row:not(:hover, :focus-within)
+    .row-action:not([aria-expanded="true"], [data-popup-open]) {
+    opacity: 0;
+  }
+}
+.row-action {
+  transition: opacity 120ms ease;
+}
+@media (prefers-reduced-motion: reduce) {
+  .row-action {
+    transition: none;
+  }
+}
+
+@media (hover: hover) and (pointer: fine) {
+  [role="tab"]:not(:hover, :focus-visible, [data-active]) + .tab-close:not(:hover, :focus-visible) {
+    opacity: 0;
+  }
+
+  [role="tab"]:not(:hover, :focus) + .terminal-close:not(:hover, :focus) {
+    opacity: 0;
+  }
+}
+
+:root {
+  --bar-height: calc(var(--spacing) * 12.5);
+  --bar-inset: calc(var(--spacing) * 3);
+  --icon-button-size: calc(var(--spacing) * 8);
+  --icon-button-icon: calc(var(--spacing) * 4);
+  --icon-button-radius: var(--radius-full);
+}
+
+.sidebar-metrics {
+  --sidebar-inset: calc(var(--spacing) * 2);
+  --sidebar-pad: calc(var(--spacing) * 1.5);
+  --sidebar-icon: calc(var(--spacing) * 4);
+  --sidebar-gap: calc(var(--spacing) * 2.5);
+  --sidebar-glyph: calc(var(--spacing) * 3);
+  --sidebar-row: calc(var(--sidebar-pad) * 2 + var(--sidebar-icon));
+  --sidebar-radius: var(--radius-row);
+  --sidebar-stroke: 1.5;
+  --bar-inset: var(--sidebar-inset);
+  --icon-button-size: var(--sidebar-row);
+  --icon-button-icon: var(--sidebar-icon);
+  --icon-button-radius: var(--sidebar-radius);
+}
+
+.sidebar-metrics svg.lucide {
+  stroke-width: var(--sidebar-stroke);
+}

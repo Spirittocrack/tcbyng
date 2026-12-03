@@ -1,0 +1,757 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { ready } from "../sessions";
+import { readSavedSetting, writeSavedSetting } from "../saved-settings";
+import { settingsEntityId, type Entity } from "@whaleshark/protocol";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, test, vi } from "vite-plus/test";
+import { readDesktop } from "../desktop/desktop";
+import { currentView, getHistory } from "../history/history";
+import { createWorkspace } from "../machines/workspace";
+import { createMockSource, sampleSettings } from "../sessions/mock";
+import { openSettings, type SettingsPage } from "../shell/overlays";
+import { renderApp } from "../test/app";
+import { fakeMachines, forgeId, localSummary, sshSummary } from "../test/machines";
+import { connectedState, fakeServer, onLocal, result } from "../test/server";
+import { asksFirst } from "./confirmations";
+import { findSettings, settingsItems } from "./search";
+import { restoreRealTimers } from "../test/timers";
+
+const root = document.documentElement;
+
+afterEach(() => {
+  restoreRealTimers();
+  vi.restoreAllMocks();
+});
+
+function pageButton(name: string) {
+  const pages = screen.getByRole("navigation", { name: "Settings pages" });
+  return within(pages).getByRole("button", { name });
+}
+
+const found = (page: HTMLElement, name: string) =>
+  page.querySelector(`[data-setting-name="${name}"]`)?.hasAttribute("data-found");
+
+describe("settings window", () => {
+  test("a page opens at its top, whatever was scrolled on the page before, and so does an agent's page", async () => {
+    const { user } = renderApp();
+    act(() => openSettings("general"));
+    await screen.findByRole("dialog", { name: "General" });
+    const content = () => screen.getByRole("dialog").querySelector(".overflow-y-auto.flex-1")!;
+    content().scrollTop = 300;
+    await user.click(pageButton("Agents"));
+    expect(content().scrollTop).toBe(0);
+    const row = await screen.findByRole("button", { name: "Sample agent" });
+    content().scrollTop = 200;
+    await user.click(row);
+    expect(content().scrollTop).toBe(0);
+  });
+
+  test("the closed part of Notifications has a name for a screen reader", async () => {
+    renderApp();
+    act(() => openSettings("notifications"));
+    const page = await screen.findByRole("dialog", { name: "Notifications" });
+    expect(within(page).getByRole("group", { name: "More" })).toBeTruthy();
+  });
+
+  test("the Settings button and Ctrl+, open it on General, the side list groups the pages and switches them, and Escape or Close closes it", async () => {
+    const { user } = renderApp();
+    const settings = screen.getByRole("button", { name: "Settings" });
+    await user.click(settings);
+    const dialog = await screen.findByRole("dialog", { name: "General" });
+    expect(within(dialog).getByRole("heading", { name: "General" })).toBeTruthy();
+    expect(pageButton("General").getAttribute("aria-current")).toBe("page");
+    const pages = screen.getByRole("navigation", { name: "Settings pages" });
+    expect(
+      within(pages)
+        .getAllByRole("heading")
+        .map((heading) => heading.textContent),
+    ).toEqual(["App", "Voice", "Workspace", "Agents"]);
+    const buttons = within(pages).getAllByRole("button");
+    expect(buttons.map((page) => page.textContent)).toEqual([
+      "General",
+      "Notifications",
+      "Keyboard shortcuts",
+      "Dictation",
+      "Word list",
+      "Read aloud",
+      "Voice conversation",
+      "Folders",
+      "Worktrees",
+      "Connections",
+      "Hub",
+      "Agents",
+      "Sessions",
+      "MCP servers",
+      "Agent tools",
+      "Diagnostics",
+      "About",
+    ]);
+    for (const button of buttons)
+      expect(button.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
+    await user.click(pageButton("Keyboard shortcuts"));
+    expect(await screen.findByRole("dialog", { name: "Keyboard shortcuts" })).toBeTruthy();
+    expect(pageButton("General").getAttribute("aria-current")).toBeNull();
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(settings);
+    await user.keyboard("{Control>},{/Control}");
+    const again = await screen.findByRole("dialog", { name: "General" });
+    await user.click(within(again).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  test("searching filters the pages, Enter opens the first match on its row, and Escape clears the search", async () => {
+    const { user } = renderApp();
+    await user.keyboard("{Control>},{/Control}");
+    const pages = await screen.findByRole("navigation", { name: "Settings pages" });
+    const search = within(pages).getByRole("searchbox", { name: "Search settings" });
+    for (const [query, title] of [
+      ["check for updates", "About"],
+      ["project trust", "Folders"],
+      ["folder trust", "Folders"],
+      ["pair phone", "Connections"],
+      ["transcription", "Dictation"],
+    ]) {
+      await user.clear(search);
+      await user.paste(query!);
+      expect(
+        within(pages)
+          .getAllByRole("button")
+          .filter((button) => !button.closest('[aria-label^="Settings on "]'))
+          .map((page) => page.textContent),
+      ).toEqual([title]);
+    }
+    await user.clear(search);
+    await user.paste("branch prefix");
+    await user.keyboard("{Enter}");
+    const page = await screen.findByRole("dialog", { name: "Worktrees" });
+    await waitFor(() => expect(found(page, "Branch names")).toBe(true));
+    await user.clear(search);
+    await user.type(search, "zzz");
+    expect(screen.getByText("No matching settings")).toBeTruthy();
+    await user.keyboard("{Escape}");
+    expect(pageButton("Connections")).toBeTruthy();
+  });
+
+  test("the command menu finds a single setting and opens its page on that row, focused", async () => {
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = within(await screen.findByRole("dialog", { name: "Command palette" }));
+    await user.click(palette.getByRole("combobox"));
+    await user.paste("terminal running");
+    const settings = palette.getByRole("group", { name: "Settings" });
+    const name = "Before closing a terminal that is busy";
+    await user.click(within(settings).getByRole("option", { name: new RegExp(name) }));
+    const page = await screen.findByRole("dialog", { name: "General" });
+    expect(screen.queryByRole("dialog", { name: "Command palette" })).toBeNull();
+    await waitFor(() => expect(found(page, name)).toBe(true));
+    await waitFor(() =>
+      expect(document.activeElement).toBe(within(page).getByRole("switch", { name })),
+    );
+  });
+
+  test.each([
+    ["colour mode", "general/Colours"],
+    ["default permission mode", "sessions/Permissions"],
+    ["OpenRouter", "sessions/Model by API key"],
+    ["title writer", "sessions/Written by"],
+    ["close terminal", "general/Before closing a terminal that is busy"],
+  ])("another name, %s, finds the setting", (query, found) => {
+    expect(findSettings(query, "linux").map((item) => `${item.page}/${item.name}`)).toContain(
+      found,
+    );
+  });
+
+  test("each searchable setting has a unique name, and a search needs every word", () => {
+    const names = settingsItems.map((item) => `${item.page}/${item.name}`);
+    expect(new Set(names).size).toBe(names.length);
+    expect(
+      findSettings("automation fail", "linux").map((item) => `${item.page}/${item.name}`),
+    ).toEqual(["notifications/An automation fails"]);
+    expect(findSettings("   ", "linux")).toEqual([]);
+  });
+});
+
+describe("a window too narrow for the list beside the page", () => {
+  test("shows one at a time, with a way back, and the focus goes along", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    act(() => openSettings("general"));
+    const page = within(await screen.findByRole("dialog", { name: "General" }));
+    expect(page.queryByRole("navigation", { name: "Settings pages" })).toBeNull();
+    await user.click(page.getByRole("button", { name: "All settings" }));
+    await screen.findByRole("dialog", { name: "Settings" });
+    expect(document.activeElement).toBe(pageButton("General"));
+    expect(screen.queryByRole("region", { name: "Look" })).toBeNull();
+    await user.click(pageButton("Sessions"));
+    await screen.findByRole("dialog", { name: "Sessions" });
+    const back = screen.getByRole("button", { name: "All settings" });
+    expect(document.activeElement).toBe(back);
+    await user.click(back);
+    act(() => openSettings("about"));
+    expect(await screen.findByRole("dialog", { name: "About" })).toBeTruthy();
+    expect(screen.queryByRole("navigation", { name: "Settings pages" })).toBeNull();
+  });
+
+  test("a setting found by search is shown and gets the focus", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(600);
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    act(() => openSettings("general"));
+    await user.click(await screen.findByRole("button", { name: "All settings" }));
+    await user.click(screen.getByRole("searchbox", { name: "Search settings" }));
+    await user.paste("fetch before");
+    await user.keyboard("{Enter}");
+    const page = await screen.findByRole("dialog", { name: "Worktrees" });
+    await waitFor(() => expect(found(page, "Fetch first")).toBe(true));
+    expect(document.activeElement?.closest("[data-setting-name]")).not.toBeNull();
+  });
+});
+
+describe("General page", () => {
+  test("holds Look, Sidebar, Your devices and Ask first, what asks first is kept in this browser, and Look sets the colours, the sizes and the code font on the document root", async () => {
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    await user.click(screen.getByRole("button", { name: "Settings" }));
+    const dialog = await screen.findByRole("dialog", { name: "General" });
+    const titles = within(dialog)
+      .getAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+    expect(titles).toEqual(["Look", "Sidebar", "Your devices", "Ask first"]);
+    expect(within(dialog).queryByText(/kept on this machine/)).toBeNull();
+    const sidebar = within(dialog).getByRole("region", { name: "Sidebar" });
+    expect(within(sidebar).queryByRole("combobox")).toBeNull();
+    const group = within(dialog).getByRole("region", { name: "Ask first" });
+    expect(
+      within(group)
+        .getAllByRole("switch")
+        .map((control) => control.getAttribute("aria-checked")),
+    ).toEqual(["true", "true", "true", "true"]);
+    const terminal = within(group).getByRole("switch", {
+      name: "Before closing a terminal that is busy",
+    });
+    await user.click(terminal);
+    expect(terminal.getAttribute("aria-checked")).toBe("false");
+    expect(asksFirst("closeTerminal")).toBe(false);
+    expect(asksFirst("archive")).toBe(true);
+    await user.click(terminal);
+    expect(asksFirst("closeTerminal")).toBe(true);
+
+    const mode = within(dialog).getByRole("group", { name: "Colours" });
+    const modePressed = (name: string) =>
+      within(mode).getByRole("button", { name }).getAttribute("aria-pressed");
+    expect(modePressed("System")).toBe("true");
+    await user.click(within(mode).getByRole("button", { name: "Dark" }));
+    expect(root.dataset.mode).toBe("dark");
+    await user.click(within(mode).getByRole("button", { name: "Light" }));
+    expect(root.dataset.mode).toBe("light");
+    act(() => writeSavedSetting("theme", "dark"));
+    expect(modePressed("Dark")).toBe("true");
+    expect(modePressed("Light")).toBe("false");
+    const stepper = (name: string) => within(within(dialog).getByRole("group", { name }));
+    const press = (name: string, step: string) =>
+      user.click(stepper(name).getByRole("button", { name: `${name}: ${step}` }));
+    const value = (name: string) => stepper(name).getByRole("status").textContent;
+    expect(["Zoom", "Message size", "Code size"].map(value)).toEqual(["100 %", "15 px", "13 px"]);
+    expect(stepper("Zoom").queryByRole("button", { name: "Zoom: reset" })).toBeNull();
+    await press("Zoom", "larger");
+    await press("Message size", "larger");
+    await press("Code size", "smaller");
+    expect(["Zoom", "Message size", "Code size"].map(value)).toEqual(["110 %", "16 px", "12 px"]);
+    const variable = (name: string) => root.style.getPropertyValue(name);
+    expect(["--ui-scale", "--message-size", "--code-size"].map(variable)).toEqual([
+      "1.1",
+      "16px",
+      "12px",
+    ]);
+    await press("Zoom", "reset");
+    expect(value("Zoom")).toBe("100 %");
+    expect(document.activeElement).toBe(
+      stepper("Zoom").getByRole("button", { name: "Zoom: larger" }),
+    );
+    act(() => writeSavedSetting("messageTextSize", 22));
+    const larger = stepper("Message size").getByRole("button", { name: "Message size: larger" });
+    expect(larger.getAttribute("aria-disabled")).toBe("true");
+    await user.click(within(dialog).getByRole("combobox", { name: "Code font" }));
+    await user.click(await screen.findByRole("option", { name: "JetBrains Mono" }));
+    expect(root.dataset.codeFont).toBe("jetbrains-mono");
+  });
+});
+
+describe("Keyboard shortcuts page", () => {
+  test("shows the commands in groups, and the search of Settings finds them by name and keys", async () => {
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    act(() => openSettings("shortcuts"));
+    const page = await screen.findByRole("dialog", { name: "Keyboard shortcuts" });
+    const groups = within(page)
+      .getAllByRole("heading", { level: 3 })
+      .map((heading) => heading.textContent);
+    expect(groups.slice(0, 3)).toEqual(["General", "Window", "Terminal"]);
+    const general = within(page).getByRole("region", { name: "General" });
+    const first = within(general).getByText("Search sessions and commands");
+    expect(first.closest("[data-setting-name]")!.querySelectorAll("kbd kbd")).toHaveLength(2);
+    expect(within(page).getByText("Side panel")).toBeTruthy();
+    const search = within(page).getByRole("searchbox", { name: "Search settings" });
+    for (const query of ["side panel", "ctrl+,"]) {
+      await user.clear(search);
+      await user.paste(query);
+      expect(
+        within(page).getByRole("list", { name: "Settings on Keyboard shortcuts" }),
+      ).toBeTruthy();
+    }
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(found(page, "Settings")).toBe(true));
+  });
+});
+
+describe("About page", () => {
+  test("on the desktop it names the app, explains the sandbox, opens the logs folder and copies details", async () => {
+    const open = vi.fn().mockResolvedValueOnce("").mockResolvedValueOnce("No such folder");
+    const { user } = renderApp({
+      source: createMockSource({ projects: [], sessions: [] }),
+      desktop: {
+        app: { version: "1.2.3" },
+        platform: "linux",
+        sandboxOff: true,
+        logs: { open },
+      },
+    });
+    act(() => openSettings("general"));
+    const general = within(await screen.findByRole("dialog", { name: "General" }));
+    await user.type(general.getByRole("searchbox", { name: "Search settings" }), "logs");
+    const listed = within(general.getByRole("list", { name: "Settings on About" }));
+    await user.click(listed.getByRole("button", { name: "Open logs folder" }));
+    const about = await screen.findByRole("dialog", { name: "About" });
+    await waitFor(() => expect(found(about, "Open logs folder")).toBe(true));
+    const dialog = within(about);
+    expect(
+      dialog.getAllByRole("heading", { level: 3 }).map((heading) => heading.textContent),
+    ).toEqual(["Whaleshark", "Updates", "Help", "Project"]);
+    expect(dialog.getByText("Version 1.2.3 · Linux")).toBeTruthy();
+    expect(dialog.getByText("Run coding agents on your own computers.")).toBeTruthy();
+    await user.click(dialog.getByRole("button", { name: "Copy version" }));
+    expect(await dialog.findByText("Copied")).toBeTruthy();
+    expect(await navigator.clipboard.readText()).toBe("Whaleshark 1.2.3 · Linux");
+    expect(dialog.getByText(/sandbox/i).textContent).toBe(
+      "One layer of protection, the sandbox of Chromium, is off because this system blocks it.",
+    );
+    const row = within(about.querySelector<HTMLElement>('[data-setting-name="Open logs folder"]')!);
+    await user.click(row.getByRole("button", { name: "Open" }));
+    expect(open).toHaveBeenCalledOnce();
+    expect(dialog.queryByRole("alert")).toBeNull();
+    await user.click(row.getByRole("button", { name: "Open" }));
+    expect((await dialog.findByRole("alert")).textContent).toBe("No such folder");
+    await user.click(dialog.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(dialog.getAllByText("Copied")).toHaveLength(2));
+    const text = await navigator.clipboard.readText();
+    expect(text.split("\n").slice(0, 1)).toEqual(["App: 1.2.3, protocol 1"]);
+    expect(text).toContain("System: ");
+    expect(text).toContain("Connections: 1\n- connection 1: sample data");
+  });
+
+  test("in a plain browser it has Updates and Help without the logs folder, and opens Getting started", async () => {
+    const { user } = renderApp({ source: createMockSource({ projects: [], sessions: [] }) });
+    act(() => openSettings("about"));
+    const dialog = await screen.findByRole("dialog", { name: "About" });
+    expect(
+      within(dialog)
+        .getAllByRole("heading", { level: 3 })
+        .map((heading) => heading.textContent),
+    ).toEqual(["Whaleshark", "Updates", "Help", "Project"]);
+    expect(within(dialog).getByText("Browser build")).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "Copy version" })).toBeNull();
+    expect(within(dialog).queryByText("Open logs folder")).toBeNull();
+    expect(within(dialog).queryByText(/sandbox/i)).toBeNull();
+    expect(within(dialog).getByText("Copy details for a bug report")).toBeTruthy();
+    const row = within(dialog).getByText("Getting started").closest("[data-setting-name]")!;
+    await user.click(within(row as HTMLElement).getByRole("button", { name: "Open" }));
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "About" })).toBeNull());
+    expect(currentView(getHistory())).toMatchObject({ kind: "start" });
+  });
+});
+
+describe("Notifications page", () => {
+  const kinds = [
+    "An agent asks for approval",
+    "An agent has a question",
+    "An agent finishes",
+    "An agent fails",
+    "An automation fails",
+  ];
+  const sound = "With sound";
+  const away = "When I'm in another window";
+  const badgeName = "Count sessions that need you on the app's icon";
+  const select = (name: string) => screen.getByRole("combobox", { name });
+  const badge = () => screen.getByRole("switch", { name: badgeName });
+  const everything = () => screen.getByRole("switch", { name: "Notifications on this computer" });
+  const send = () => screen.getByRole("button", { name: "Send" });
+
+  async function page(supported = true, badgeSupported = true) {
+    const notifications = {
+      supported: async () => supported,
+      focused: async () => true,
+      onFocusChange: () => () => {},
+      onClick: () => () => {},
+      show: vi.fn(async () => {}),
+      close: vi.fn(),
+      setBadge: vi.fn(async (_count: number) => badgeSupported),
+    };
+    const view = renderApp({ desktop: readDesktop({ notifications }) });
+    await act(async () => openSettings("notifications"));
+    return { ...view, notifications };
+  }
+
+  const asked = () => screen.getByRole("switch", { name: "Show what is asked" });
+
+  test("the choices and the badge show defaults and remember each choice on reload", async () => {
+    const { user, unmount } = await page();
+    expect(kinds.map((kind) => select(kind).textContent)).toEqual([
+      sound,
+      sound,
+      away,
+      sound,
+      sound,
+    ]);
+    expect(badge().getAttribute("aria-checked")).toBe("true");
+    expect(Object.keys(localStorage).filter((key) => key.includes("notify"))).toEqual([]);
+    const changed = ["Without sound", away, sound, "Off", "Off"];
+    for (const [index, kind] of kinds.entries()) {
+      await user.click(select(kind));
+      const list = await screen.findByRole("listbox");
+      expect(
+        within(list)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual([sound, "Without sound", away, "Off"]);
+      await user.click(within(list).getByRole("option", { name: changed[index]! }));
+    }
+    await user.click(badge());
+    expect(readSavedSetting("notify.automation")).toBe("off");
+    expect(asked().getAttribute("aria-checked")).toBe("true");
+    await user.click(asked());
+    expect(readSavedSetting("notify.asked")).toBe(false);
+    unmount();
+    await page();
+    expect(kinds.map((kind) => select(kind).textContent)).toEqual(changed);
+    expect(badge().getAttribute("aria-checked")).toBe("false");
+  });
+
+  test("the switch at the top turns all of them off, and each keeps its choice", async () => {
+    writeSavedSetting("notify.finished", "off");
+    const { user } = await page();
+    await user.click(everything());
+    for (const kind of kinds) expect(select(kind).matches(":disabled")).toBe(true);
+    expect(select(kinds[1]!).textContent).toBe(sound);
+    await user.click(everything());
+    expect(select(kinds[1]!).matches(":disabled")).toBe(false);
+    expect(select(kinds[2]!).textContent).toBe("Off");
+  });
+
+  test("Tab reaches every control and Enter sends one test with focus and all kinds off", async () => {
+    for (const kind of ["approval", "question", "finished", "failed", "automation"] as const)
+      writeSavedSetting(`notify.${kind}`, "off");
+    const { user, notifications } = await page();
+    const dialog = screen.getByRole("dialog", { name: "Notifications" });
+    for (const text of [
+      "Your phone has its own setting",
+      "Also for trust and secrets",
+      "If nothing appears, check that your system allows notifications for Whaleshark",
+    ])
+      expect(within(dialog).getByText(text)).toBeTruthy();
+    within(dialog).getByRole("button", { name: "Close" }).focus();
+    screen.getByText("More").closest("details")!.open = true;
+    for (const control of [
+      everything(),
+      ...kinds.map(select),
+      send(),
+      screen.getByText("More"),
+      asked(),
+      badge(),
+    ]) {
+      await user.tab();
+      expect(document.activeElement).toBe(control);
+    }
+    send().focus();
+    notifications.show.mockRejectedValueOnce(new Error("delivery failed"));
+    await user.keyboard("{Enter}");
+    expect(notifications.show).toHaveBeenCalledExactlyOnceWith({
+      key: "test",
+      title: "Whaleshark",
+      body: "Notifications are working",
+      silent: false,
+      urgency: "normal",
+    });
+    expect(notifications.setBadge.mock.calls).toEqual([[0]]);
+    expect(screen.queryByText("delivery failed")).toBeNull();
+  });
+
+  test("a missing or unsupported bridge disables delivery independently of the badge, and an unsupported badge is hidden", async () => {
+    const disabledDelivery = () => {
+      expect(screen.getByText("Not available here")).toBeTruthy();
+      for (const control of [...kinds.map(select), send()])
+        expect(control.matches(":disabled")).toBe(true);
+      expect(everything().hasAttribute("data-disabled")).toBe(true);
+    };
+    const missing = renderApp();
+    await act(async () => openSettings("notifications"));
+    expect(screen.queryByRole("switch", { name: badgeName })).toBeNull();
+    disabledDelivery();
+    missing.unmount();
+    const unsupported = await page(false);
+    await unsupported.user.click(badge());
+    expect(badge().getAttribute("aria-checked")).toBe("false");
+    disabledDelivery();
+    unsupported.unmount();
+    await page(true, false);
+    expect(screen.queryByRole("switch", { name: badgeName })).toBeNull();
+    expect(select(kinds[0]!).textContent).toBe(sound);
+    expect(send().matches(":disabled")).toBe(false);
+  });
+});
+
+describe("Applies to, with two connections", () => {
+  type Settings = Record<string, unknown>;
+  const { onlyHere: _onlyHere, ...older } = sampleSettings;
+  const base = { ...older, defaultPermissionMode: "ask", branchPrefix: "ws/" };
+
+  const entities = (seq: number, name: string, settings: Settings): Entity[] => [
+    { kind: "machine", id: "m", seq, data: { name } },
+    { kind: "settings", id: settingsEntityId, seq, data: settings } as unknown as Entity,
+  ];
+
+  async function start({
+    desk = {} as Settings,
+    harbor = {} as Settings | null,
+    name = "desk",
+  } = {}) {
+    const local = localSummary(connectedState(1), { name });
+    const state = connectedState(1, "1", [], forgeId);
+    const remote = sshSummary(forgeId, "harbor", undefined, { state });
+    const machines = fakeMachines(harbor ? [local, remote] : [local]);
+    const a = fakeServer(local.state, true);
+    const b = fakeServer(state, true);
+    machines.part.server = (id) => (id === "local" ? a.server : b.server);
+    const desktop = { machines: machines.part, server: a.server };
+    const workspace = createWorkspace(desktop);
+    const { user } = renderApp({ workspace, desktop });
+    const live = harbor ? [a, b] : [a];
+    await waitFor(() => {
+      for (const fake of live) expect(fake.waiting()).toContain("directory.subscribe");
+    });
+    await act(async () => {
+      const directory = { epoch: "e", seq: 1, reset: true };
+      a.subscribed(1, { ...directory, entities: entities(1, name, { ...base, ...desk }) });
+      if (harbor)
+        b.subscribed(1, { ...directory, entities: entities(1, "harbor", { ...base, ...harbor }) });
+    });
+    await waitFor(() =>
+      expect(
+        workspace.source.getState()?.machines.filter((row) => ready(row.connection)),
+      ).toHaveLength(live.length),
+    );
+    const lose = () =>
+      act(async () => b.setState({ state: "connecting", ...onLocal, machine: forgeId }));
+    return { user, a, b, lose, source: workspace.source };
+  }
+
+  type User = Awaited<ReturnType<typeof start>>["user"];
+  type Fake = ReturnType<typeof fakeServer>;
+
+  const updates = (fake: Fake) =>
+    fake.requests.filter((request) => request.method === "settings.update").map((r) => r.params);
+
+  async function page(name: SettingsPage, title: string) {
+    act(() => openSettings(name));
+    return within(await screen.findByRole("dialog", { name: title }));
+  }
+
+  const scopes = () => screen.getAllByRole("combobox", { name: "Applies to" });
+
+  async function choose(user: User, name: string) {
+    await user.click(scopes()[0]!);
+    await user.click(await screen.findByRole("option", { name }));
+  }
+
+  const mode = () => screen.getByRole("combobox", { name: "Permissions" });
+  const limit = () => screen.getByRole("switch", { name: "Continue when the limit resets" });
+
+  async function chooseMode(user: User, name: string) {
+    await user.click(mode());
+    await user.click(await screen.findByRole("option", { name }));
+  }
+
+  test("a change for all goes once to each server, the row saves until all answered, and a server that drops is named", async () => {
+    const { user, a, b } = await start();
+    await page("sessions", "Sessions");
+    expect(scopes()[0]!.textContent).toBe("All connections");
+    await chooseMode(user, "Auto");
+    expect([updates(a), updates(b)]).toEqual([
+      [{ defaultPermissionMode: "auto" }],
+      [{ defaultPermissionMode: "auto" }],
+    ]);
+    await act(async () => a.replyTo("settings.update", result({})));
+    expect(screen.getByText("Saving…")).toBeTruthy();
+    expect(mode().hasAttribute("disabled")).toBe(true);
+    await act(async () => b.replyTo("settings.update", result({})));
+    await waitFor(() => expect(mode().hasAttribute("disabled")).toBe(false));
+    expect(screen.queryByText("Saving…")).toBeNull();
+    await user.click(limit());
+    await act(async () => {
+      a.replyTo("settings.update", result({}));
+      b.replyTo("settings.update", { outcome: "failure", reason: "connection_lost" });
+    });
+    expect((await screen.findByRole("alert")).textContent).toBe(
+      "Could not confirm the change. Check the setting on harbor before trying again.",
+    );
+  });
+
+  test("what belongs to one connection waits for a choice of one, and the choice stays across pages and sends to no other", async () => {
+    const { user, a, b } = await start();
+    const worktrees = await page("worktrees", "Worktrees");
+    const button = (name: string) => worktrees.getByRole<HTMLButtonElement>("button", { name });
+    expect(worktrees.getAllByText(/Choose one connection to change this\./)).toHaveLength(2);
+    expect([button("Change…").disabled, button("Look at them…").disabled]).toEqual([true, true]);
+    await choose(user, "harbor");
+    await waitFor(() => expect(scopes()[0]).toBe(document.activeElement));
+    await waitFor(() => expect(button("Change…").disabled).toBe(false));
+    expect(button("Look at them…").disabled).toBe(false);
+    await page("sessions", "Sessions");
+    expect(scopes()[0]!.textContent).toBe("harbor");
+    await user.click(limit());
+    expect([updates(a), updates(b)]).toEqual([[], [{ continueAfterLimit: true }]]);
+    await page("agent-tools", "Agent tools");
+    expect(scopes()[0]!.textContent).toBe("harbor");
+  });
+
+  test("values that differ show as mixed with each value named", async () => {
+    const { user, a, b } = await start({
+      desk: { continueAfterLimit: true },
+      harbor: { defaultPermissionMode: "auto", worktreeIdleDays: 30, branchPrefix: "" },
+    });
+    await page("sessions", "Sessions");
+    expect(mode().textContent).toBe("Mixed");
+    expect(screen.getByText("desk: Ask for everything · harbor: Auto")).toBeTruthy();
+    const mixed = screen.getByRole("checkbox", { name: "Continue when the limit resets" });
+    expect(mixed.getAttribute("aria-checked")).toBe("mixed");
+    await user.click(mixed);
+    expect([updates(a), updates(b)]).toEqual([
+      [{ continueAfterLimit: true }],
+      [{ continueAfterLimit: true }],
+    ]);
+
+    const worktrees = await page("worktrees", "Worktrees");
+    const field = (name: string) => worktrees.getByRole<HTMLInputElement>("textbox", { name });
+    const days = field("Suggest worktrees not used for");
+    expect([days.value, days.placeholder]).toEqual(["", "Mixed"]);
+    expect(worktrees.getByText("desk: ws/ · harbor: No word")).toBeTruthy();
+    const prefix = field("Fixed word");
+    await user.type(prefix, "x");
+    await user.clear(prefix);
+    await user.tab();
+    expect(updates(a)).toHaveLength(1);
+    await user.type(days, "21");
+    await user.tab();
+    expect([updates(a).at(-1), updates(b).at(-1)]).toEqual([
+      { worktreeIdleDays: 21 },
+      { worktreeIdleDays: 21 },
+    ]);
+  });
+
+  test("a connection that is away keeps its settings, which the page says once", async () => {
+    const { user, a, b, lose } = await start();
+    await lose();
+    await page("sessions", "Sessions");
+    expect(screen.getAllByText(/not connected/).map((line) => line.textContent)).toEqual([
+      "harbor is not connected and keeps its settings. What your computers share follows at the next connection.",
+    ]);
+    await user.click(limit());
+    expect([updates(a), updates(b)]).toEqual([[{ continueAfterLimit: true }], []]);
+  });
+
+  test("the line about several that are away begins with a capital letter", async () => {
+    const { a, lose } = await start({ name: "This computer" });
+    await lose();
+    act(() => a.setState({ state: "connecting", ...onLocal }));
+    await page("sessions", "Sessions");
+    expect(await screen.findByText(/^This computer and harbor are not connected/)).toBeTruthy();
+  });
+
+  test("a shared setting changes everywhere, but not where a connection has its own", async () => {
+    const { user, a, b } = await start({
+      desk: { onlyHere: [] },
+      harbor: { onlyHere: ["branchPrefix"], branchPrefix: "feat/" },
+    });
+    const worktrees = await page("worktrees", "Worktrees");
+    const prefix = worktrees.getByRole<HTMLInputElement>("textbox", { name: "Fixed word" });
+    expect(prefix.value).toBe("ws/");
+    expect(worktrees.getByText("Only on harbor: feat/")).toBeTruthy();
+    await user.type(prefix, "x/");
+    await user.tab();
+    expect([updates(a), updates(b)]).toEqual([
+      [{ branchPrefix: "ws/x/", scope: "everywhere" }],
+      [],
+    ]);
+    await page("sessions", "Sessions");
+    await user.click(limit());
+    expect(updates(b)).toEqual([{ continueAfterLimit: true, scope: "everywhere" }]);
+    await chooseMode(user, "Auto");
+    expect(updates(b).at(-1)).toEqual({ defaultPermissionMode: "auto" });
+  });
+
+  test("a shared setting changed for one connection is only its own, with a way back", async () => {
+    const { user, a, b } = await start({
+      desk: { onlyHere: [] },
+      harbor: { onlyHere: ["snoozeUntilLimit"], snoozeUntilLimit: true },
+    });
+    await page("sessions", "Sessions");
+    await choose(user, "harbor");
+    await user.click(limit());
+    expect([updates(a), updates(b)]).toEqual([[], [{ continueAfterLimit: true, scope: "here" }]]);
+    expect(screen.getAllByText("Only on this computer")).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "Use the shared value" }));
+    expect(b.requests.filter(({ method }) => method === "settings.follow")).toMatchObject([
+      { params: { names: ["snoozeUntilLimit"] } },
+    ]);
+  });
+
+  test("where each connection has its own, all of them cannot change at once", async () => {
+    const { a, b } = await start({
+      desk: { onlyHere: ["continueAfterLimit"] },
+      harbor: { onlyHere: ["continueAfterLimit"], continueAfterLimit: true },
+    });
+    await page("sessions", "Sessions");
+    expect(screen.getByText("Only on desk: Off")).toBeTruthy();
+    expect(screen.getByText("Only on harbor: On")).toBeTruthy();
+    expect(screen.getByText(/Each computer has its own/)).toBeTruthy();
+    expect([updates(a), updates(b)]).toEqual([[], []]);
+  });
+
+  test("one connection has no choice of connections", async () => {
+    const { user, a } = await start({ harbor: null });
+    await page("sessions", "Sessions");
+    expect(screen.queryByRole("combobox", { name: "Applies to" })).toBeNull();
+    await user.click(limit());
+    expect(updates(a)).toEqual([{ continueAfterLimit: true }]);
+  });
+
+  test("Projects lists the chosen connection's projects, or all with their connections", async () => {
+    const { user, a, b } = await start();
+    const project = (fake: Fake, name: string, id = "p1", seq = 2) =>
+      act(async () =>
+        fake.changed(1, "e", seq - 1, seq, [
+          { kind: "project", id, seq, data: { name, path: "/work/" + name } },
+        ]),
+      );
+    await project(a, "reef");
+    await project(b, "cove");
+    await page("projects", "Folders");
+    const listed = () =>
+      Array.from(document.querySelectorAll("[data-project-id]"), (row) =>
+        row.getAttribute("data-project-id"),
+      );
+    await waitFor(() => expect(listed()).toEqual([forgeId + "/p1", "local/p1"]));
+    const entry = (name: RegExp) => screen.getByRole("button", { name });
+    expect(entry(/^cove/).textContent).toBe("coveharbor");
+    expect(entry(/^reef/).textContent).toBe("reefdesk");
+    await choose(user, "desk");
+    await waitFor(() => expect(listed()).toEqual(["local/p1"]));
+  });
+});

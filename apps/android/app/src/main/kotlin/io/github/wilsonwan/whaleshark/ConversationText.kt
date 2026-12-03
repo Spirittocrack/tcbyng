@@ -1,0 +1,459 @@
+package io.github.wilsonwan.whaleshark
+
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.widget.Toast
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.unit.dp
+import androidx.core.net.toUri
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+
+/** False when Android does not take the text, such as one that is too long for it. */
+internal fun Context.copyText(text: String) =
+    try {
+        getSystemService(ClipboardManager::class.java)
+            .setPrimaryClip(ClipData.newPlainText("Text", text))
+        true
+    } catch (_: RuntimeException) {
+        false
+    }
+
+/** Opens [url] in the browser. Says so and gives false when the phone has none. */
+internal fun Context.openPage(url: String) =
+    try {
+        startActivity(
+            Intent(Intent.ACTION_VIEW, url.toUri()).addCategory(Intent.CATEGORY_BROWSABLE)
+        )
+        true
+    } catch (_: ActivityNotFoundException) {
+        Toast.makeText(this, "No browser available.", Toast.LENGTH_SHORT).show()
+        false
+    }
+
+@Composable
+internal fun Copyable(
+    text: String,
+    prompt: Boolean = false,
+    content: @Composable () -> Unit,
+) {
+    val context = LocalContext.current
+    val keeper = LocalPromptKeeper.current.takeIf { prompt }
+    var show by remember { mutableStateOf(false) }
+    Box(
+        Modifier.pointerInput(Unit) { detectTapGestures(onLongPress = { show = true }) }
+            .semantics {
+                onLongClick("Copy") {
+                    show = true
+                    true
+                }
+            }
+    ) {
+        content()
+        DropdownMenu(show, { show = false }) {
+            CoverConversation()
+            DropdownMenuItem(
+                text = { Text("Copy") },
+                onClick = {
+                    context.copyText(text)
+                    show = false
+                },
+            )
+            if (keeper != null)
+                DropdownMenuItem(
+                    text = { Text("Save as prompt") },
+                    onClick = {
+                        show = false
+                        keeper.keep(text)
+                    },
+                    modifier = Modifier.testTag("keep-prompt"),
+                )
+        }
+    }
+}
+
+private const val PROSE_CHUNK_SIZE = 2048
+
+private fun String.chunkEnd(start: Int, size: Int): Int {
+    val end = minOf(start + size, length)
+    return if (end < length && this[end].isLowSurrogate() && this[end - 1].isHighSurrogate())
+        end - 1
+    else end
+}
+
+internal fun lineChunks(text: String): List<String> = buildList {
+    var start = 0
+    do {
+        val end = text.chunkEnd(start, 1024)
+        add(text.substring(start, end))
+        start = end
+    } while (start < text.length)
+}
+
+internal fun wrappedChunks(text: String): List<String> = buildList {
+    var start = 0
+    do {
+        var end = text.chunkEnd(start, PROSE_CHUNK_SIZE)
+        var next = end
+        val line = if (end < text.length) text.lastIndexOf('\n', end - 1) else -1
+        if (line > start) {
+            end = line
+            next = line + 1
+        }
+        add(text.substring(start, end))
+        start = next
+    } while (start < text.length)
+}
+
+/**
+ * Monospace text that breaks at the edge, so that all of it can be read without scrolling aside.
+ */
+@Composable
+internal fun Wrapped(text: String) {
+    Surface(
+        Modifier.fillMaxWidth(),
+        MaterialTheme.shapes.medium,
+        MaterialTheme.colorScheme.surfaceContainerHighest,
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            for (piece in remember(text) { wrappedChunks(text) }) Text(
+                remember(piece) { revealHidden(piece) },
+                inlineContent = marks,
+                style = codeStyle(MaterialTheme.typography.bodyMedium),
+            )
+        }
+    }
+}
+
+@Composable
+internal fun Monospace(text: String, reveal: Boolean = true) {
+    val lines = remember(text) { if (text.length > 1024) text.lines() else emptyList() }
+    @Composable
+    fun piece(value: String) {
+        Text(
+            remember(value, reveal) { if (reveal) revealHidden(value) else AnnotatedString(value) },
+            softWrap = false,
+            style = codeStyle(),
+            inlineContent = marks,
+        )
+    }
+    // Compose cannot measure an unbounded, megabyte-wide Text in a single layout.
+    if (lines.any { it.length > 1024 }) {
+        for (line in lines) {
+            val chunks = remember(line) { lineChunks(line) }
+            LazyRow(Modifier.fillMaxWidth().testTag("wide-line")) {
+                items(chunks.size) { piece(chunks[it]) }
+            }
+        }
+    } else {
+        Box(Modifier.horizontalScroll(rememberScrollState())) { piece(text) }
+    }
+}
+
+@Composable
+private fun rememberParsedBlocks(
+    source: MarkdownSource,
+    cache: MarkdownCache,
+    initial: List<MarkdownBlock>?,
+    onParsed: () -> Unit,
+): List<MarkdownBlock> {
+    val afterParsing by rememberUpdatedState(onParsed)
+    val latest by rememberUpdatedState(source)
+    var blocks by
+        remember(cache, source.id) {
+            mutableStateOf(initial.orEmpty(), referentialEqualityPolicy())
+        }
+    val first = remember(cache, source.id) { blocks }
+    LaunchedEffect(cache, source.id) { snapshotFlow { latest }.collect { blocks = cache.read(it) } }
+    DisposableEffect(blocks) {
+        if (blocks !== first) afterParsing()
+        onDispose {}
+    }
+    return blocks
+}
+
+/** The blocks of the [source]. There are none until it is parsed for the first time. */
+@Composable
+internal fun rememberMarkdown(
+    source: MarkdownSource,
+    cache: MarkdownCache,
+    onParsed: () -> Unit,
+): List<MarkdownBlock> {
+    val ready = remember(cache, source) { source.plain ?: cache.cached(source) }
+    return if (ready != null && !source.streaming) ready
+    else rememberParsedBlocks(source, cache, ready, onParsed)
+}
+
+@Composable
+internal fun Markdown(source: MarkdownSource, cache: MarkdownCache, onParsed: () -> Unit) =
+    Markdown(source, rememberMarkdown(source, cache, onParsed))
+
+@Composable
+internal fun Markdown(source: MarkdownSource, blocks: List<MarkdownBlock>) {
+    var address by remember { mutableStateOf<String?>(null) }
+    val present = remember(source.id) { IntArray(1) { blocks.size } }
+    val open = remember { { url: String -> address = url } }
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        val pictures = LocalSessionPictures.current
+        val all =
+            remember(blocks, pictures, source.id) {
+                if (pictures == null) emptyMap()
+                else blocks.pictures().associateWith { pictures.of(source, it) }
+            }
+        MarkdownBlocks(
+            blocks,
+            source.reveal,
+            !source.streaming,
+            if (source.streaming) present[0] else null,
+            { block ->
+                val picture = all[block]
+                val text =
+                    @Composable {
+                        RichText(block.text, false, source.reveal, !source.streaming, open)
+                    }
+                if (pictures == null || picture == null) text()
+                else
+                    ReplyPicture(
+                        pictures,
+                        all.values.toList(),
+                        picture,
+                        block.alt,
+                        source.streaming,
+                        text,
+                    )
+            },
+            open,
+        )
+    }
+    SideEffect { if (present[0] == 0) present[0] = blocks.size }
+    address?.let { url -> LinkDialog(url) { address = null } }
+}
+
+@Composable
+internal fun LinkDialog(url: String, dismiss: () -> Unit) {
+    val context = LocalContext.current
+    CoverConversation()
+    AlertDialog(
+        onDismissRequest = dismiss,
+        title = { Text("Open link?") },
+        text = {
+            Text(
+                remember(url) { revealHidden(url) },
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+            )
+        },
+        confirmButton = {
+            Action("Open", "open-link", look = Look.FILLED) {
+                dismiss()
+                context.openPage(url)
+            }
+        },
+        dismissButton = { Action("Cancel", "cancel-link", onClick = dismiss) },
+    )
+}
+
+/** While text streams in, the first [present] blocks were there when it came into view. */
+@Composable
+private fun MarkdownBlocks(
+    blocks: List<MarkdownBlock>,
+    reveal: Boolean,
+    named: Boolean,
+    present: Int? = null,
+    picture: @Composable (MarkdownBlock.Picture) -> Unit,
+    open: (String) -> Unit,
+) {
+    for ((index, block) in blocks.withIndex()) when (block) {
+        is MarkdownBlock.Prose -> {
+            val arrivals = remember {
+                Arrivals(if (present != null && index >= present) 0 else null)
+            }
+            RichText(
+                block.text,
+                block.heading,
+                reveal,
+                named,
+                open,
+                arrivals.takeIf { present != null && index == blocks.lastIndex },
+            )
+        }
+        is MarkdownBlock.Indented ->
+            Row {
+                DisableSelection {
+                    Text(
+                        if (reveal) revealHidden(block.marker) else AnnotatedString(block.marker),
+                        Modifier.padding(start = 6.dp, end = 12.dp),
+                        inlineContent = marks,
+                        style = conversationText,
+                    )
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    MarkdownBlocks(block.body, reveal, named, picture = picture, open = open)
+                }
+            }
+        MarkdownBlock.Rule -> HorizontalDivider()
+        is MarkdownBlock.Picture -> picture(block)
+        is MarkdownBlock.Code -> {
+            val context = LocalContext.current
+            Surface(
+                Modifier.fillMaxWidth(),
+                MaterialTheme.shapes.medium,
+                MaterialTheme.colorScheme.surfaceContainer,
+            ) {
+                Column {
+                    Row(
+                        Modifier.padding(start = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Box(Modifier.weight(1f)) {
+                            ProvideTextStyle(MaterialTheme.typography.labelMedium) {
+                                DisableSelection {
+                                    block.language?.let { if (reveal) Revealed(it) else Text(it) }
+                                }
+                            }
+                        }
+                        IconAction(
+                            LineIcons.copy,
+                            "Copy code",
+                            "copy-code",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        ) {
+                            context.copyText(block.text)
+                        }
+                    }
+                    Box(Modifier.padding(start = 12.dp, end = 12.dp, bottom = 12.dp)) {
+                        Monospace(block.text, reveal = reveal)
+                    }
+                }
+            }
+        }
+        is MarkdownBlock.Table ->
+            Column(Modifier.testTag("markdown-table").horizontalScroll(rememberScrollState())) {
+                block.rows.forEachIndexed { index, cells ->
+                    Row {
+                        for (cell in cells) Box(
+                            Modifier.width(144.dp).padding(top = 4.dp, end = 8.dp, bottom = 4.dp)
+                        ) {
+                            RichText(cell, index == 0, reveal, named, open)
+                        }
+                    }
+                    HorizontalDivider()
+                }
+            }
+    }
+}
+
+private fun AnnotatedString.fileWords(named: Boolean) =
+    getStringAnnotations(FILE, 0, length) +
+        if (named) getStringAnnotations(NAME, 0, length) else emptyList()
+
+/** A file that a tap opens needs no path after its caption. */
+private fun AnnotatedString.withoutPathsOf(opened: Set<String>): AnnotatedString {
+    val captions =
+        getStringAnnotations(FILE, 0, length)
+            .filter { it.item in opened }
+            .mapTo(HashSet()) {
+                it.end
+            }
+    val paths = getStringAnnotations(TARGET, 0, length).filter { it.start in captions }
+    if (paths.isEmpty()) return this
+    return buildAnnotatedString {
+        var at = 0
+        for (path in paths.sortedBy { it.start }) {
+            append(this@withoutPathsOf.subSequence(at, path.start))
+            at = path.end
+        }
+        append(this@withoutPathsOf.subSequence(at, this@withoutPathsOf.length))
+    }
+}
+
+@Composable
+private fun RichText(
+    original: AnnotatedString,
+    title: Boolean,
+    reveal: Boolean,
+    named: Boolean,
+    open: (String) -> Unit,
+    arrivals: Arrivals? = null,
+) {
+    val folder = LocalSessionFolder.current
+    val words = remember(original, named) { original.fileWords(named) }
+    val places =
+        words
+            .mapNotNull { word ->
+                folder.place(word.item, word.tag == FILE)?.let { word.item to it }
+            }
+            .toMap()
+    if (words.isNotEmpty() && folder.files != null)
+        LaunchedEffect(words, folder) { folder.files.want(folder.names(words)) }
+    val text =
+        remember(original, reveal, places) {
+            original.withoutPathsOf(places.keys).let { if (reveal) markedText(it) else it }
+        }
+    val color = MaterialTheme.colorScheme.primary
+    val formatted =
+        remember(text, color, open, folder, places, named) {
+            val links =
+                text.getStringAnnotations("address", 0, text.length).map { it to open } +
+                    text.fileWords(named).mapNotNull { link ->
+                        val place = places[link.item] ?: return@mapNotNull null
+                        link to { _: String -> folder.open?.invoke(place) ?: Unit }
+                    }
+            if (links.isEmpty()) text
+            else
+                buildAnnotatedString {
+                    append(text)
+                    for ((link, follow) in links) {
+                        val style =
+                            TextLinkStyles(
+                                SpanStyle(color, textDecoration = TextDecoration.Underline)
+                            )
+                        addLink(
+                            LinkAnnotation.Clickable(link.item, style) { follow(link.item) },
+                            link.start,
+                            link.end,
+                        )
+                    }
+                }
+        }
+    @Composable
+    fun piece(value: AnnotatedString) {
+        Text(
+            value,
+            (if (title) Modifier.semantics { heading() } else Modifier).then(
+                if (arrivals == null || value.length < formatted.length) Modifier
+                else Modifier.fadesIn(arrivals, value.length)
+            ),
+            style = conversationText,
+            fontWeight = if (title) FontWeight.Bold else null,
+            onTextLayout = { arrivals?.layout = it },
+            inlineContent = if (reveal) marks else emptyMap(),
+        )
+    }
+    if (formatted.length <= PROSE_CHUNK_SIZE) piece(formatted)
+    else
+        Column {
+            var start = 0
+            while (start < formatted.length) {
+                val end = formatted.text.chunkEnd(start, PROSE_CHUNK_SIZE)
+                piece(formatted.subSequence(start, end))
+                start = end
+            }
+        }
+}

@@ -1,0 +1,338 @@
+package io.github.wilsonwan.whaleshark
+
+import android.content.ClipboardManager
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.robolectric.RuntimeEnvironment
+
+class FilesScreenTest : ShellFixture() {
+    private fun TestScope.settle() {
+        compose.waitForIdle()
+        testScheduler.runCurrent()
+        compose.waitForIdle()
+    }
+
+    private fun TestScope.enter() {
+        tap("session-s1")
+        settle()
+        tap("menu-New session")
+        tap("session-files")
+        settle()
+        compose.awaitNodes(hasTestTag("entry-0"))
+    }
+
+    private fun refresh() {
+        val actions =
+            tag("file-entries").fetchSemanticsNode().config[SemanticsActions.CustomActions]
+        compose.runOnIdle { actions.single { it.label == "Refresh" }.action() }
+    }
+
+    @Test
+    fun browserRotationCopyAndBackKeepTheOpenTimeline() = runTest {
+        val fake = openList()
+        enter()
+        tag("home").assertDoesNotExist()
+        tag("entry-0").assertTextContains("docs").assertHeightIsAtLeast(48.dp)
+        tag("entry-6").assert(hasContentDescription("ignored, 13 B, ignored"))
+        tag("entry-3").assertHasNoClickAction()
+        tag("file-entries").performScrollToNode(hasTestTag("entry-14"))
+        for (index in listOf(10, 11, 12, 14)) tag("entry-$index").assertHasNoClickAction()
+        compose.onNodeWithText("Link outside the working folder").assertExists()
+        tag("file-entries").performScrollToNode(hasTestTag("entry-0"))
+        tap("entry-0")
+        settle()
+        tag("file-part-0").assertTextContains("docs")
+        refresh()
+        settle()
+        assertEquals(3, fake.params("files.list").size)
+        tap("file-root")
+        settle()
+        tap("entry-2")
+        settle()
+        settle()
+        compose.onNode(isHeading() and hasText("alias")).assertExists()
+        compose.onNodeWithText("second").assertExists()
+        tap("copy-path")
+        assertEquals(
+            "alias",
+            compose.activity
+                .getSystemService(ClipboardManager::class.java)
+                .primaryClip!!
+                .getItemAt(0)
+                .text
+                .toString(),
+        )
+        RuntimeEnvironment.setQualifiers("w840dp-h900dp")
+        compose.activityRule.scenario.recreate()
+        awaitTag("file-title")
+        settle()
+        tag("session-s1").assertIsSelected()
+        compose.onNode(isHeading() and hasText("alias")).assertExists()
+        assertEquals(JsonPrimitive("v"), fake.params("files.read").last()["known"])
+        tap("back")
+        settle()
+        tag("file-entries").assertIsDisplayed()
+        tap("back")
+        settle()
+        tag("conversation").assertIsDisplayed()
+        assertEquals(listOf("timeline.subscribe s1"), fake.timelineCalls())
+    }
+
+    @Test
+    fun searchAndFindShowMarksAndKeepRawPaths() = runTest {
+        val fake = openList()
+        val name = "x\u202e\ny"
+        fake.files.list = { params ->
+            if ("path" in params) fake.files.listing(name, listOf("note"))
+            else
+                fake.files.listing("").changed {
+                    putJsonArray("entries") {
+                        addJsonObject {
+                            put("kind", "folder")
+                            put("name", name)
+                        }
+                    }
+                }
+        }
+        val path = "$name/note"
+        fake.foundFiles = fileReply(path, complete = false)
+        fake.files.search = { fake.files.matches(path) }
+        enter()
+        fun checkMarks(tag: String) {
+            tag(tag)
+                .assert(hasText("U+202E", substring = true) and hasText("U+000A", substring = true))
+        }
+        checkMarks("entry-0")
+        tap("entry-0")
+        settle()
+        checkMarks("file-part-0")
+        tag("file-options").assertDoesNotExist()
+        tag("file-query").performTextInput("s")
+        tap("file-options")
+        tag("file-case").assertHeightIsAtLeast(48.dp)
+        tap("file-regex")
+        tag("file-regex").assertDoesNotExist()
+        tag("file-query").performImeAction()
+        settle()
+        compose.onNodeWithText("4 matching lines").assertExists()
+        assertEquals(JsonPrimitive(true), fake.params("files.search").last()["regex"])
+        compose.onNodeWithText("Not every file was searched.").assertExists()
+        checkMarks("found-0")
+        compose
+            .onNode(isHeading() and hasText("U+000A", substring = true))
+            .assert(hasText("U+202E", substring = true))
+        tag("match-0-0").assertHeightIsAtLeast(48.dp).performClick()
+        settle()
+        settle()
+        checkMarks("file-title")
+        tag("line-2").assertExists()
+        assertEquals(JsonPrimitive(path), fake.params("files.read").first()["path"])
+        tap("back")
+        tag("match-0-0").assertExists()
+        tap("found-0")
+        settle()
+        tap("copy-path")
+        assertEquals(
+            path,
+            compose.activity
+                .getSystemService(ClipboardManager::class.java)
+                .primaryClip!!
+                .getItemAt(0)
+                .text
+                .toString(),
+        )
+        tap("back")
+        tap("back")
+        tap("back")
+        tag("conversation").assertExists()
+    }
+
+    @Test
+    fun failuresAndChangesKeepPagesUntilReload() = runTest {
+        val fake = openList()
+        enter()
+        fake.failNext("files.read", "permission_denied", "Permission denied")
+        tap("entry-4")
+        settle()
+        compose.onNodeWithText("Permission denied").assertExists()
+        tap("files-retry")
+        settle()
+        settle()
+        compose.onNodeWithText("This file changed on disk.").assertExists()
+        compose.onNodeWithText("first").assertExists()
+        val original = fake.files.read
+        fake.files.read = { fake.files.page("new\u202e", version = "new") }
+        tap("file-reload")
+        settle()
+        compose.onNodeWithText("U+202E", substring = true).assertExists()
+        assertFalse("known" in fake.params("files.read").last())
+        tap("back")
+        fake.files.read = original
+        tap("entry-7")
+        settle()
+        compose
+            .onNodeWithText("Images are not shown in this version.", substring = true)
+            .assertExists()
+    }
+
+    @Test
+    fun jumpAndReloadRestoreTheLineAndWaitForScrolling() = runTest {
+        val fake = openList()
+        fake.files.search = { fake.files.matches(line = 75) }
+        val first = (1..50).joinToString("") { "row $it\n" }
+        val second = (51..150).joinToString("") { "row $it\n" }
+        var version = "old"
+        fake.files.read = { params ->
+            if ("offset" !in params || params["offset"] == JsonPrimitive(0L))
+                fake.files.page(first, next = first.length.toLong(), version = version)
+            else fake.files.page(second, first.length.toLong(), version = version)
+        }
+        enter()
+        tag("file-query").performTextInput("row")
+        tag("file-query").performImeAction()
+        settle()
+        tap("match-0-0")
+        settle()
+        compose.awaitNodes(hasTestTag("line-75"))
+        tag("line-75").assertIsDisplayed().assert(hasAnyDescendant(hasText(" 75  ")))
+        tag("line-1").assertDoesNotExist()
+        tag("file-lines").performScrollToIndex(81)
+        version = "new"
+        compose.activityRule.scenario.recreate()
+        awaitTag("file-lines")
+        settle()
+        tap("file-reload")
+        settle()
+        compose.awaitNodes(hasTestTag("line-82"))
+        tag("line-82").assertIsDisplayed()
+        tag("line-1").assertDoesNotExist()
+        assertEquals(
+            listOf(
+                null,
+                JsonPrimitive(first.length),
+                JsonPrimitive(0),
+                null,
+                JsonPrimitive(first.length),
+            ),
+            fake.params("files.read").map { it["offset"] },
+        )
+    }
+
+    @Test
+    fun changingSessionDiscardsTheOutstandingFolder() = runTest {
+        RuntimeEnvironment.setQualifiers("w840dp-h900dp")
+        compose.activityRule.scenario.recreate()
+        awaitTag("add")
+        val fake = openList()
+        enter()
+        val gate = fake.hold("files.list")
+        fake.failNext("files.list", "not_found", "old session")
+        tap("entry-0")
+        settle()
+        tap("session-s2")
+        settle()
+        gate.complete(Unit)
+        settle()
+        tag("session-s2").assertIsSelected()
+        tag("files").assertDoesNotExist()
+        compose.onNodeWithText("old session").assertDoesNotExist()
+        assertEquals(
+            listOf("timeline.subscribe s1", "timeline.unsubscribe s1", "timeline.subscribe s2"),
+            fake.timelineCalls(),
+        )
+    }
+
+    @Test
+    fun rotationKeepsSubmittedSingleCharactersAndSearchFailures() = runTest {
+        val fake = openList()
+        enter()
+        for (query in listOf("x", "🐋")) {
+            val gate = fake.hold("files.search")
+            tag("file-query").performTextReplacement(query)
+            tag("file-query").performImeAction()
+            settle()
+            tag("files-loading").assertExists()
+            compose.activityRule.scenario.recreate()
+            awaitTag("file-query")
+            gate.complete(Unit)
+            settle()
+            tag("file-query").assertTextContains(query)
+            tag("match-0-0").assertExists()
+        }
+        fake.failNext("files.search", "git_busy", "Busy")
+        tag("file-query").performTextReplacement("z")
+        tag("file-query").performImeAction()
+        settle()
+        compose.activityRule.scenario.recreate()
+        awaitTag("file-query")
+        settle()
+        compose.onNodeWithText("Busy").assertExists()
+        tap("files-retry")
+        settle()
+        tag("match-0-0").assertExists()
+    }
+
+    @Test
+    fun rotationKeepsFailedRefreshAndRetry() = runTest {
+        val fake = openList()
+        enter()
+        fake.failNext("files.list", "worktree_removed", "Removed")
+        refresh()
+        settle()
+        compose.activityRule.scenario.recreate()
+        awaitTag("file-entries")
+        settle()
+        compose.onNodeWithText("Removed").assertExists()
+        tag("entry-0").assertExists()
+        tap("files-retry")
+        settle()
+        assertEquals(3, fake.params("files.list").size)
+        tag("files-retry").assertDoesNotExist()
+    }
+
+    @Test
+    fun repeatedNamesStayVisibleAndRefreshable() = runTest {
+        val fake = openList()
+        enter()
+        fake.files.list = { fake.files.listing("", listOf("same", "same", "other")) }
+        refresh()
+        settle()
+        compose.onAllNodesWithText("same").assertCountEquals(2)
+        refresh()
+        settle()
+        assertEquals(3, fake.params("files.list").size)
+        tag("entry-2").assertTextContains("other")
+    }
+
+    @Test
+    fun changedAndNewFilesSaySoAndFoldersDoNot() = runTest {
+        val fake = openList()
+        val files = fake.files
+        files.status = files.status(files.changed("docs/note"), files.untracked("docs/idea"))
+        files.list = { params ->
+            if ("path" in params) files.listing("docs", listOf("idea", "note", "other"))
+            else files.listing("")
+        }
+        fake.foundFiles = fileReply("docs/note")
+        enter()
+        settle()
+        tag("entry-0").assertContentDescriptionEquals("docs, Folder")
+        tap("entry-0")
+        settle()
+        tag("entry-0").assertContentDescriptionEquals("idea, New")
+        tag("entry-1").assertContentDescriptionEquals("note, Changed")
+        tag("entry-2").assertContentDescriptionEquals("other, 13 B")
+        tag("file-query").performTextInput("no")
+        tag("file-query").performImeAction()
+        settle()
+        tag("found-0").assertContentDescriptionEquals("note, docs, Changed")
+        tap("file-clear")
+        settle()
+        tag("entry-1").assertContentDescriptionEquals("note, Changed")
+    }
+}

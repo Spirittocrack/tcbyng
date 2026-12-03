@@ -1,0 +1,481 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.runtime.*
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.SessionResult
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+internal fun DirectorySnapshot.project(id: String) =
+    entities[EntityKey("project", id)]?.data as? EntityData.Project
+
+internal fun DirectorySnapshot.projectAt(path: String) =
+    entities.values.firstOrNull { (it.data as? EntityData.Project)?.path == path }?.id
+
+/** A part of how the sessions of a project start, that the person is choosing. */
+internal enum class StartPart {
+    PERMISSIONS,
+    PLACE,
+    TRUST,
+    ICON,
+}
+
+/** The open page of a project. [alone] tells that it was not opened from the list of projects. */
+internal class ProjectEditor(val id: String, val epoch: String, val alone: Boolean = false) {
+    var rename by mutableStateOf<Draft?>(null)
+    var error by mutableStateOf<String?>(null)
+
+    var choosing by mutableStateOf<StartPart?>(null)
+    val agents = AgentSheetState()
+    var showsAll by mutableStateOf(false)
+
+    /** The connection to the computer whose permissions and trust the person is choosing. */
+    var trusting by mutableStateOf<String?>(null)
+
+    /** Whether the person is choosing the computers it goes from. */
+    var removing by mutableStateOf(false)
+
+    fun edit(value: String) {
+        rename = rename?.edit(value, MAX_RENAME_INPUT)
+        error = null
+    }
+}
+
+internal class RemovalDialog(val id: String, val epoch: String) {
+    var shown by mutableStateOf<ProjectRemoval?>(null)
+    var changed by mutableStateOf(false)
+    var busy by mutableStateOf(false)
+    var removing by mutableStateOf(false)
+    var error by mutableStateOf<String?>(null)
+    var counted: Map<String, Long>? = null
+}
+
+private fun DirectorySnapshot.sessionsOf(project: String) =
+    entities.values
+        .filter { (it.data as? EntityData.Session)?.project == project }
+        .associate { it.id to it.seq }
+
+internal fun SessionResult.Failure.projectMessage() = if (replyLost) displayMessage() else message
+
+internal class MachineProjects(private val machine: MachineSessions) {
+    private val directory
+        get() = machine.link.directory.snapshot.value
+
+    private val changes = mutableStateMapOf<String, Unit>()
+
+    /** The connections whose computers get a project too, once the directory shows it here. */
+    private val alsoOn = mutableMapOf<String, List<String>>()
+
+    fun busy(id: String) = id in changes
+
+    var adding by mutableStateOf(false)
+        private set
+
+    var editor by mutableStateOf<ProjectEditor?>(null)
+        private set
+
+    /** The open page that adds a project. */
+    var adder by mutableStateOf<ProjectAdder?>(null)
+        private set
+
+    /** Whether the open page is on its way to a project, or asks about the trust of a new one. */
+    val addsNow
+        get() = adding || adder?.goesOn == true
+
+    var removal by mutableStateOf<RemovalDialog?>(null)
+        private set
+
+    private var epoch: String? = null
+    private var icons = emptyMap<String, String?>()
+
+    fun observe() {
+        val snapshot = directory
+        val current = snapshot.cursor?.epoch
+        epoch = current
+        editor?.let {
+            if (it.epoch != current || snapshot.project(it.id) == null) editor = null
+        }
+        removal?.let {
+            if (it.epoch != current || snapshot.project(it.id) == null) removal = null
+            else if (it.counted != null && it.counted != snapshot.sessionsOf(it.id))
+                machine.connection?.let { connection -> count(it, connection) }
+        }
+        adder?.folders?.observe()
+        observeIcons(snapshot)
+        observeTrust()
+        bringAdded()
+    }
+
+    private fun observeIcons(snapshot: DirectorySnapshot) {
+        val now = snapshot.projects().associate { it.id to it.data.icon }
+        val changed = now.filter { (id, icon) -> id in icons && icons[id] != icon }
+        icons = now
+        changed.keys.forEach(machine.icons::changed)
+    }
+
+    private fun observeTrust() {
+        val view = adder ?: return
+        val project = view.trusting ?: return
+        when (directory.project(project)?.trust) {
+            ProjectTrust.ASK -> Unit
+            null -> view.trusting = null
+            else -> goTo(project)
+        }
+    }
+
+    private fun bringAdded() {
+        val here = alsoOn.keys.mapNotNull { id -> directory.project(id)?.let { id to it } }
+        for ((id, project) in here) {
+            val machines = alsoOn.remove(id).orEmpty()
+            val way = bringWay(project.sharedKey, project.address) ?: continue
+            if (!project.apart) machine.bringing.list.bring(machines, project.name, way)
+        }
+    }
+
+    fun back(): Boolean {
+        val sheet = editor
+        when {
+            removal != null -> closeRemoval()
+            sheet?.removing == true -> sheet.removing = false
+            sheet?.rename != null -> {
+                sheet.rename = null
+                sheet.error = null
+            }
+            sheet?.alone == true -> return false
+            sheet != null -> editor = null
+            adder?.goesBack() == true -> Unit
+            adder != null -> closeAdder()
+            else -> return false
+        }
+        return true
+    }
+
+    /** Goes on adding a project on the computer of [other]. */
+    fun addOn(other: MachineProjects) {
+        val view = adder
+        closeAdder()
+        other.add(view?.opensSession ?: true, view?.finder?.text?.text?.toString().orEmpty())
+    }
+
+    fun closeAdder() {
+        adder?.folders?.close()
+        adder = null
+    }
+
+    /** Leaves the page that adds a project for [project], chosen for the next session. */
+    fun goTo(project: String) {
+        startsSession = adder?.opensSession == true
+        closeAdder()
+        machine.newSession.startIn(project)
+    }
+
+    /**
+     * Goes to the project [id] that was just added, once the directory lists it. Asks about trust
+     * before where its folder holds something to trust.
+     */
+    suspend fun arrive(connection: Connected, id: String) {
+        val view = adder ?: return
+        val listed =
+            withTimeoutOrNull(LONGEST_WAIT_MS) {
+                machine.link.directory.snapshot.first { it.project(id) != null }.project(id)
+            }
+        if (listed?.trust == ProjectTrust.ASK && PROJECT_PLACES in connection.features) {
+            val holds = machine.actions.clones(connection, projectToTrust(id))
+            if (view !== adder) return
+            if (holds is SessionResult.Success && holds.value) {
+                view.trusting = id
+                return observeTrust()
+            }
+        }
+        if (view === adder) goTo(id)
+    }
+
+    fun open(id: String, epoch: String, alone: Boolean = false) {
+        if (directory.cursor?.epoch != epoch || directory.project(id) == null) return
+        editor = ProjectEditor(id, epoch, alone)
+    }
+
+    /** Leaves the page of a project that was opened from elsewhere, to show the list. */
+    fun leaveAlone() {
+        if (editor?.alone == true) editor = null
+    }
+
+    /** Lets a new session start in the project [id]. */
+    fun newSession(id: String) {
+        startsSession = true
+        machine.newSession.startHere(id)
+    }
+
+    fun openFolder(path: String, epoch: String) {
+        val id = directory.projectAt(path) ?: return
+        open(id, epoch)
+    }
+
+    fun askRemoval(id: String) {
+        val connection = machine.connection ?: return
+        val epoch = directory.cursor?.epoch ?: return
+        if (removal != null || busy(id) || directory.project(id) == null) return
+        count(RemovalDialog(id, epoch).also { removal = it }, connection)
+    }
+
+    /**
+     * Removes the project here and on the computers of [others], where that was asked. This one is
+     * the last, so that the page of the project stays while another can still fail.
+     */
+    fun removeWith(others: List<MachineProjects>) {
+        machine.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            others.mapNotNull { it.removeAsked() }.joinAll()
+            if (others.any { it.removal != null }) return@launch
+            removeAsked()?.join()
+            if (removal == null) editor?.removing = false
+        }
+    }
+
+    private fun removeAsked(): Job? {
+        val connection = machine.connection ?: return null
+        return removal?.let { count(it, connection, remove = true) }
+    }
+
+    fun closeRemoval() {
+        if (removal?.removing == true) return
+        removal = null
+    }
+
+    fun count(dialog: RemovalDialog, connection: Connected, remove: Boolean = false): Job? {
+        if (dialog.busy || removal !== dialog) return null
+        dialog.busy = true
+        dialog.removing = remove
+        dialog.error = null
+        dialog.counted = directory.sessionsOf(dialog.id)
+        return machine.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                val removes = removeIfUnchanged(dialog, connection, remove)
+                if (removal !== dialog) return@launch
+                when (removes) {
+                    is SessionResult.Success -> {
+                        removal = null
+                        if (editor?.id == dialog.id) editor = null
+                    }
+                    is SessionResult.Failure -> dialog.error = removes.projectMessage()
+                    null -> Unit
+                }
+            } finally {
+                dialog.busy = false
+                dialog.removing = false
+            }
+            if (removal === dialog && dialog.counted != directory.sessionsOf(dialog.id))
+                count(dialog, connection)
+        }
+    }
+
+    private suspend fun removeIfUnchanged(
+        dialog: RemovalDialog,
+        connection: Connected,
+        remove: Boolean,
+    ): SessionResult<*>? {
+        val counts = machine.actions.projectRemoval(connection, dialog.id)
+        if (removal !== dialog) return null
+        if (counts is SessionResult.Failure) {
+            if (counts.code == "not_found") removal = null
+            return counts
+        }
+        val fresh = (counts as SessionResult.Success).value
+        val previous = dialog.shown
+        dialog.shown = fresh
+        if (previous != null && previous != fresh) dialog.changed = true
+        if (!remove || previous != fresh) return null
+        return machine.actions.write(connection) {
+            if (removal === dialog) removeProject(dialog.id) else null
+        }
+    }
+
+    /** True once a project was added for a new session, until that shows. */
+    var startsSession by mutableStateOf(false)
+
+    /** Opens the page that adds a project. New session follows it with [opensSession]. */
+    fun add(opensSession: Boolean = true, typed: String = "") {
+        if (adder != null || machine.connection == null || directory.cursor == null) return
+        editor = null
+        adder = ProjectAdder(machine, opensSession, typed).also { it.folders.observe() }
+    }
+
+    /** Renames the project here, and in the [others] where it is on another computer too. */
+    fun rename(
+        sheet: ProjectEditor,
+        connection: Connected,
+        others: List<Pair<MachineProjects, String>> = emptyList(),
+    ) {
+        val draft = sheet.rename ?: return
+        val name = draft.takeIf { it.attempted == null }?.let { projectName(it.text) } ?: return
+        fun eligible() =
+            editor === sheet &&
+                connection === machine.connection &&
+                sheet.epoch == directory.cursor?.epoch &&
+                draft === sheet.rename &&
+                directory.project(sheet.id).let { it != null && it.name != name }
+        if (busy(sheet.id) || !eligible()) return
+        sheet.error = null
+        for ((other, id) in others) other.change(id, { sheet.error = it }) {
+            val here = other.directory.project(id)
+            other.machine.actions.changeProject(it, renameProject(id, name)) {
+                here != null && here.name != name
+            }
+        }
+        change(
+            sheet.id,
+            { if (editor === sheet) sheet.error = it },
+            { if (sheet.rename === draft) sheet.rename = null },
+        ) {
+            machine.actions.changeProject(it, renameProject(sheet.id, name), ::eligible)
+        }
+    }
+
+    fun setTrust(id: String, trust: ProjectTrust, failed: (String) -> Unit) =
+        change(id, failed) { connection ->
+            val epoch = directory.cursor?.epoch
+            machine.actions.write(connection) {
+                val now = directory.project(id)?.trust
+                val eligible = epoch == directory.cursor?.epoch && now != null && now != trust
+                if (eligible) setTrust(id, trust) else null
+            }
+        }
+
+    /** Keeps the project apart from others with the name of its folder, or joins it with them. */
+    fun setApart(id: String, apart: Boolean, failed: (String) -> Unit) =
+        change(id, failed) { connection ->
+            val epoch = directory.cursor?.epoch
+            machine.actions.write(connection) {
+                val eligible =
+                    epoch == directory.cursor?.epoch && directory.project(id)?.apart == !apart
+                if (eligible) setApart(id, apart) else null
+            }
+        }
+
+    /** Sets what new sessions of the project start with. Null follows the computer. */
+    fun setAgent(id: String, agent: NewSessionAgent?, failed: (String) -> Unit) =
+        send(id, setProjectAgent(id, agent), failed)
+
+    fun setMode(id: String, mode: PermissionMode?, failed: (String) -> Unit) =
+        send(id, setProjectMode(id, mode), failed)
+
+    fun setIcon(id: String, icon: String, failed: (String) -> Unit) =
+        send(id, setProjectIcon(id, icon), failed)
+
+    fun setPlace(id: String, worktree: Boolean, failed: (String) -> Unit, done: () -> Unit) =
+        send(id, setWorktreeByDefault(id, worktree), failed, done)
+
+    private fun send(
+        id: String,
+        call: SessionCall<Unit>,
+        failed: (String) -> Unit,
+        done: () -> Unit = {},
+    ) =
+        change(id, failed, done) { connection ->
+            machine.actions.write(connection) {
+                if (directory.project(id) != null) send(call) else null
+            }
+        }
+
+    private fun change(
+        id: String,
+        failed: (String) -> Unit,
+        done: () -> Unit = {},
+        call: suspend (Connected) -> SessionResult<*>?,
+    ) {
+        val connection = machine.connection ?: return
+        if (busy(id)) return
+        changes[id] = Unit
+        machine.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                when (val result = call(connection)) {
+                    is SessionResult.Success -> done()
+                    is SessionResult.Failure -> failed(result.projectMessage())
+                    null -> Unit
+                }
+            } finally {
+                changes.remove(id)
+            }
+        }
+    }
+
+    /** Adds the folder at [path] while the page that adds a project is closed. */
+    fun addHere(path: String, failed: (String) -> Unit) =
+        change(path, failed) { machine.actions.changeProject(it, addProject(path)) { true } }
+
+    /** Makes a folder called [name] and adds it. */
+    fun create(connection: Connected, name: String) {
+        val finder = adder?.finder ?: return
+        make(connection, createProject(name)) {
+            finder.refused(
+                if (it.code == ErrorCodes.ALREADY_EXISTS)
+                    "There is already something named $name in ${finder.usual}. Choose another name."
+                else it.projectMessage()
+            )
+        }
+    }
+
+    /** Adds the folder at [path], and on the computers of the connections [others] too. */
+    fun addFound(connection: Connected, path: String, others: List<String>) {
+        val finder = adder?.finder ?: return
+        make(connection, addProject(path), others) { finder.refused(it.projectMessage()) }
+    }
+
+    /** Adds the folder at [path] that the browser of folders shows. */
+    fun addShown(connection: Connected, path: String, others: List<String>) {
+        val view = adder?.folders ?: return
+        val lookup = view.lookup
+        val epoch = directory.cursor?.epoch
+        fun eligible() = lookup == view.lookup && view.canAdd(connection, directory, path)
+        if (adding || !eligible()) return
+        view.dismissAddError()
+        make(connection, addProject(path), others, ::eligible) {
+            if (it.replyLost || lookup == view.lookup && epoch == directory.cursor?.epoch)
+                view.refused(path, it)
+        }
+    }
+
+    private fun make(
+        connection: Connected,
+        call: SessionCall<Project>,
+        others: List<String> = emptyList(),
+        eligible: () -> Boolean = { true },
+        refused: (SessionResult.Failure) -> Unit,
+    ) {
+        val view = adder ?: return
+        val epoch = directory.cursor?.epoch ?: return
+        fun current() =
+            view === adder &&
+                editor == null &&
+                connection === machine.connection &&
+                directory.cursor?.epoch == epoch &&
+                eligible()
+        if (adding || !current()) return
+        adding = true
+        machine.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                when (val result = machine.actions.changeProject(connection, call, ::current)) {
+                    is SessionResult.Success -> {
+                        val id = result.value.id
+                        machine.newSession.startIn(id)
+                        alsoOn[id] = others
+                        bringAdded()
+                        if (view === adder) arrive(connection, id)
+                    }
+                    is SessionResult.Failure -> if (view === adder) refused(result)
+                    null -> Unit
+                }
+            } finally {
+                adding = false
+            }
+        }
+    }
+
+    private companion object {
+        const val LONGEST_WAIT_MS = 5000L
+    }
+}

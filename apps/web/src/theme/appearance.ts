@@ -1,0 +1,113 @@
+import { savedSettings } from "@whaleshark/protocol";
+import { useSyncExternalStore } from "react";
+import { readSavedSetting, watchSavedSettings } from "../saved-settings/store";
+import type { DesktopZoom } from "../desktop";
+import { followWindowZoom, windowZooms, zoomWindow } from "./zoom";
+
+export const modes = savedSettings.theme.values;
+export const fontPresets = savedSettings.font.values;
+export const codeFonts = savedSettings.codeFont.values;
+
+export type Mode = (typeof modes)[number];
+export type FontPreset = (typeof fontPresets)[number];
+export type CodeFont = (typeof codeFonts)[number];
+
+export interface Appearance {
+  mode: Mode;
+  font: FontPreset;
+  /** The zoom of the whole interface, in per cent. */
+  zoom: number;
+  /** The size of message text in pixels, before the zoom. */
+  messageSize: number;
+  /** The size of code in pixels, before the zoom. */
+  codeSize: number;
+  codeFont: CodeFont;
+}
+
+export const modeLabels: Record<Mode, string> = {
+  system: "System",
+  light: "Light",
+  dark: "Dark",
+};
+
+export const fontPresetLabels: Record<FontPreset, string> = {
+  geist: "Geist",
+  inter: "Inter and JetBrains Mono",
+  system: "System",
+};
+
+export const codeFontLabels: Record<CodeFont, string> = {
+  match: "Same as the font",
+  "geist-mono": "Geist Mono",
+  "jetbrains-mono": "JetBrains Mono",
+  system: "System",
+};
+
+function readAppearance(): Appearance {
+  return {
+    mode: readSavedSetting("theme"),
+    font: readSavedSetting("font"),
+    zoom: readSavedSetting("interfaceSize"),
+    messageSize: readSavedSetting("messageTextSize"),
+    codeSize: readSavedSetting("codeTextSize"),
+    codeFont: readSavedSetting("codeFont"),
+  };
+}
+
+/** Writes the appearance to the document root. This is the only state it changes. */
+export function applyAppearance(
+  appearance: Appearance,
+  root: HTMLElement = document.documentElement,
+) {
+  root.dataset.mode = appearance.mode;
+  root.dataset.font = appearance.font;
+  root.style.setProperty("--ui-scale", windowZooms() ? "1" : String(appearance.zoom / 100));
+  root.style.setProperty("--message-size", `${appearance.messageSize}px`);
+  root.style.setProperty("--code-size", `${appearance.codeSize}px`);
+  root.dataset.codeFont = appearance.codeFont;
+}
+
+let current = readAppearance();
+let stopWatching: (() => void) | undefined;
+const listeners = new Set<() => void>();
+
+function refresh() {
+  current = readAppearance();
+  zoomWindow(current.zoom);
+  applyAppearance(current);
+  for (const listener of listeners) listener();
+}
+
+/**
+ * Applies the saved appearance and follows its changes. Call it once, before the first render.
+ * With a window that zooms, the zoom is the window's own.
+ */
+export function initAppearance(window?: DesktopZoom) {
+  stopWatching?.();
+  const stopZoom = followWindowZoom(window);
+  const stopSettings = watchSavedSettings(
+    ["theme", "font", "interfaceSize", "messageTextSize", "codeTextSize", "codeFont"],
+    refresh,
+  );
+  stopWatching = () => {
+    stopZoom();
+    stopSettings();
+  };
+  refresh();
+}
+
+export function getAppearance(): Appearance {
+  return current;
+}
+
+/** Calls the listener after a change is on the document root. Returns a stop. */
+export function subscribeAppearance(listener: () => void) {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useAppearance(): Appearance {
+  return useSyncExternalStore(subscribeAppearance, getAppearance, getAppearance);
+}

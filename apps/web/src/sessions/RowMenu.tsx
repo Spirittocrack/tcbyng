@@ -1,0 +1,210 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { keepRunsFeature } from "@whaleshark/protocol";
+import {
+  Archive,
+  ArchiveRestore,
+  Clock,
+  Info,
+  Link,
+  ListMinus,
+  ListPlus,
+  Mail,
+  MailOpen,
+  Pencil,
+  Pin,
+  PinOff,
+  SquareTerminal,
+  Sun,
+} from "lucide-react";
+import type { ReactNode } from "react";
+import { contextLevel, contextPercent } from "../agent-line";
+import { ShareItem } from "../guests";
+import { showToolsTab, toolTabIcons, type ToolTab } from "../shell";
+import { openTerminals } from "../terminals";
+import { cx } from "../ui/classes";
+import { WorktreeItems } from "../worktrees/SessionWorktree";
+import { MenuItem, MenuSeparator, MenuSubmenu } from "../ui/Menu";
+import { useSourceState, type RowAction, type SessionSource } from "./data";
+import { showDetails } from "./details";
+import type { Section, Session } from "./model";
+import type { Outcome } from "./project-actions";
+import { hasFeature } from "./ready";
+import { ownerOf } from "./owner";
+import { families } from "./subagents";
+import { mondayAtNine, tomorrowAtNine } from "./time";
+
+const hour = 3_600_000;
+
+/** The times the Snooze submenu offers, worked out when an item is chosen. */
+export const snoozeChoices: ReadonlyArray<{ label: string; until: (now: number) => number }> = [
+  { label: "For 1 hour", until: (now) => now + hour },
+  { label: "For 3 hours", until: (now) => now + 3 * hour },
+  { label: "Until tomorrow at 09:00", until: tomorrowAtNine },
+  { label: "Until Monday at 09:00", until: mondayAtNine },
+];
+
+export type RunAction = (action: RowAction, call: () => Promise<Outcome<void>>) => void;
+
+/** The one list of what a person can do with a session, for its row and for its page. */
+export function RowMenuItems({
+  session,
+  section,
+  source,
+  busy,
+  run,
+  snooze,
+  onRename,
+  enter,
+  places,
+  invoker,
+  renameKey,
+  children,
+}: {
+  session: Session;
+  section: Section;
+  source: SessionSource;
+  busy: boolean;
+  run: RunAction;
+  snooze: (until: number) => void;
+  onRename: () => void;
+  /** Opens the session, unless the menu belongs to its page. */
+  enter: () => void;
+  /** More places, after those of every session. */
+  places?: ReactNode;
+  invoker: () => HTMLElement | null;
+  renameKey?: string;
+  /** The items of the page of the session. */
+  children?: ReactNode;
+}) {
+  const { id } = session;
+  const listed = section === "needs-you" || section === "sessions";
+  const own = !ownerOf(session, families(useSourceState()?.sessions));
+  const item = (action: RowAction, call: () => Promise<Outcome<void>>) => ({
+    disabled: busy,
+    onClick: () => run(action, call),
+  });
+  const place = (tab: ToolTab) => {
+    const Icon = toolTabIcons[tab];
+    return {
+      icon: <Icon />,
+      onClick: () => {
+        enter();
+        showToolsTab(tab);
+      },
+    };
+  };
+  const linked = session.links
+    ? session.links.pulls + session.links.issues
+    : Number(session.pullRequest !== null);
+  const context = contextPercent(session.context);
+  return (
+    <>
+      <MenuItem {...place("changes")}>Changes</MenuItem>
+      <MenuItem {...place("files")}>Files</MenuItem>
+      <MenuItem
+        icon={<SquareTerminal />}
+        onClick={() => {
+          enter();
+          openTerminals();
+        }}
+      >
+        Terminal
+      </MenuItem>
+      <MenuItem {...place("browser")}>Browser</MenuItem>
+      {places}
+      <MenuSeparator />
+      <MenuItem {...place("pull-request")} icon={<Link />} end={linked || undefined}>
+        Linked PRs and issues
+      </MenuItem>
+      <MenuItem {...place("subagents")}>Subagents</MenuItem>
+      {session.automation !== undefined &&
+        hasFeature(source.getConnection(), keepRunsFeature) &&
+        (session.kept ? (
+          <MenuItem
+            icon={<ListMinus />}
+            {...item("take out of the list", () => source.keep(id, false))}
+          >
+            Take out of the list
+          </MenuItem>
+        ) : (
+          <MenuItem icon={<ListPlus />} {...item("keep in the list", () => source.keep(id, true))}>
+            Keep in the list
+          </MenuItem>
+        ))}
+      {listed && own ? (
+        session.pinnedAt === null ? (
+          <MenuItem icon={<Pin />} {...item("pin", () => source.pin(id))}>
+            Pin
+          </MenuItem>
+        ) : (
+          <MenuItem icon={<PinOff />} {...item("unpin", () => source.unpin(id))}>
+            Unpin
+          </MenuItem>
+        )
+      ) : null}
+      <MenuItem icon={<Pencil />} hint={renameKey} disabled={busy} onClick={onRename}>
+        Rename
+      </MenuItem>
+      {session.unread ? (
+        <MenuItem icon={<MailOpen />} {...item("mark as read", () => source.markRead(id))}>
+          Mark as read
+        </MenuItem>
+      ) : (
+        <MenuItem icon={<Mail />} {...item("mark as unread", () => source.markUnread(id))}>
+          Mark as unread
+        </MenuItem>
+      )}
+      {section === "sessions" && own ? (
+        <MenuSubmenu label="Snooze" icon={<Clock />} disabled={busy}>
+          {snoozeChoices.map((choice) => (
+            <MenuItem
+              key={choice.label}
+              disabled={busy}
+              onClick={() => snooze(choice.until(Date.now()))}
+            >
+              {choice.label}
+            </MenuItem>
+          ))}
+        </MenuSubmenu>
+      ) : null}
+      {section === "snoozed" ? (
+        <MenuItem icon={<Sun />} {...item("wake", () => source.wake(id))}>
+          Wake now
+        </MenuItem>
+      ) : null}
+      {section === "sessions" || section === "snoozed" ? (
+        <MenuItem icon={<Archive />} {...item("archive", () => source.archive(id))}>
+          Archive
+        </MenuItem>
+      ) : null}
+      {section === "archived" ? (
+        <MenuItem icon={<ArchiveRestore />} {...item("unarchive", () => source.unarchive(id))}>
+          Unarchive
+        </MenuItem>
+      ) : null}
+      <MenuSeparator />
+      {children}
+      <ShareItem session={session} invoker={invoker} />
+      <WorktreeItems session={session} invoker={invoker} />
+      <MenuItem
+        icon={<Info />}
+        end={
+          session.context &&
+          context !== null && (
+            <span
+              className={cx(contextLevel(session.context) !== "normal" && "text-appr-badge-fg")}
+            >
+              Context {context}%
+            </span>
+          )
+        }
+        onClick={() => {
+          enter();
+          showDetails(id);
+        }}
+      >
+        Details
+      </MenuItem>
+    </>
+  );
+}

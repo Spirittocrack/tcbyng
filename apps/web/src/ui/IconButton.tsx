@@ -1,0 +1,84 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { Button as BaseButton } from "@base-ui/react/button";
+import { Toggle } from "@base-ui/react/toggle";
+import type { ReactNode } from "react";
+import { cx, disabledLook } from "./classes";
+import { KeyHint } from "./KeyHint";
+import { Tooltip } from "./Tooltip";
+
+export type IconButtonVariant = "plain" | "filled";
+
+export interface IconButtonProps extends Omit<
+  BaseButton.Props,
+  "className" | "children" | "value"
+> {
+  /** Required. Shown as the tooltip and used as the accessible name. */
+  label: string;
+  icon: ReactNode;
+  variant?: IconButtonVariant;
+  /** The keyboard shortcut of what the button does, shown in its tooltip. */
+  shortcut?: string;
+  tooltip?: ReactNode;
+  /** Passing any of these makes the button a toggle that can be pressed. */
+  pressed?: boolean;
+  defaultPressed?: boolean;
+  onPressedChange?: (pressed: boolean) => void;
+  className?: string;
+}
+
+const base = cx(
+  "inline-flex size-(--icon-button-size) shrink-0 items-center justify-center rounded-(--icon-button-radius) text-muted transition-colors",
+  "[&_svg]:size-(--icon-button-icon) [&_svg]:shrink-0 [&_svg]:stroke-[1.75]",
+  "not-data-disabled:hover:text-primary",
+  "data-pressed:bg-chosen data-pressed:text-primary",
+  disabledLook,
+);
+
+const variants: Record<IconButtonVariant, string> = {
+  plain: "not-data-disabled:not-data-pressed:hover:bg-hover",
+  filled: "bg-control not-data-disabled:not-data-pressed:hover:bg-control-hover",
+};
+
+export function IconButton({
+  label,
+  icon,
+  variant = "plain",
+  shortcut,
+  tooltip,
+  pressed,
+  defaultPressed,
+  onPressedChange,
+  className,
+  ...props
+}: IconButtonProps) {
+  if (!label.trim()) throw new Error("An icon button needs a label.");
+  const classes = cx(base, variants[variant], className);
+  const pressable =
+    pressed !== undefined || defaultPressed !== undefined || onPressedChange !== undefined;
+  const control = pressable ? (
+    <Toggle
+      {...props}
+      pressed={pressed}
+      defaultPressed={defaultPressed}
+      onPressedChange={onPressedChange ? (next) => onPressedChange(next) : undefined}
+      aria-label={label}
+      className={classes}
+    >
+      {icon}
+    </Toggle>
+  ) : (
+    <BaseButton {...props} aria-label={label} className={classes}>
+      {icon}
+    </BaseButton>
+  );
+  const text = tooltip ?? label;
+  const content = shortcut ? (
+    <span className="flex items-center gap-2">
+      {text}
+      <KeyHint>{shortcut}</KeyHint>
+    </span>
+  ) : (
+    text
+  );
+  return <Tooltip content={content}>{control}</Tooltip>;
+}

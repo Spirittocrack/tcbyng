@@ -1,0 +1,958 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import {
+  Check,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Columns2,
+  Eye,
+  PanelLeft,
+  Space,
+  WrapText,
+} from "lucide-react";
+import {
+  startTransition,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import { lineCounts, type FileChange, type Hunk } from "../diff";
+import { errorCode } from "@whaleshark/protocol";
+import { gitStoreFor } from "../git/holder";
+import { diffContent, fileLists, hiddenDiffText, type FileRow } from "../git/model";
+import { PathText } from "../git/PathText";
+import { createDiffBatcher, type DiffBatcher } from "../git/diff-batch";
+import { createQueue } from "../git/queue";
+import { plainText, splitPath } from "../git/paths";
+import {
+  useGitSource,
+  type BaseFiles,
+  type DiffRequest,
+  type GitDiff,
+  type GitStatus,
+} from "../git/source";
+import { shownHunks } from "../requests/model";
+import { useSavedSetting } from "../saved-settings";
+import { agentRunning, type Outcome, type Session } from "../sessions";
+import { pathInside, useSessionFolder } from "../timeline/session-folder";
+import { useEarlier, useFeed } from "../timeline/use-feed";
+import { Button } from "../ui/Button";
+import { cx } from "../ui/classes";
+import { count } from "../ui/count";
+import { IconButton } from "../ui/IconButton";
+import { ScrollRootContext } from "../ui/keep-in-place";
+import { Select } from "../ui/Select";
+import { CommentBar } from "./CommentBar";
+import { commentsOf, type SessionComments } from "./comments";
+import { useEarlierEdits, withEarlier } from "./earlier-edits";
+import { Filling, useDrawn } from "./filling";
+import { CommentedDiffs } from "./LineNotes";
+import { changeRanges, rangeLabels, recordedChanges, type ChangeRange } from "./model";
+import { revealed, useReveal, type Reveal } from "./reveal";
+import { seenFilesOf, stampOf, useMark, type SeenFiles } from "./seen";
+
+interface Shown {
+  key: string;
+  path: string;
+  fullPath?: string;
+  note?: string;
+  added: number | null;
+  removed: number | null;
+  /** Names what the file shows. Absent while that is not known. */
+  stamp?: () => string;
+  body: ReactNode;
+}
+
+interface Look {
+  comments: SessionComments;
+  filling: Filling;
+  diffs: DiffBatcher;
+  wrap: boolean;
+  split: boolean;
+  ignoreWhitespace: boolean;
+  range: ChangeRange;
+  seen: SeenFiles;
+  /** Whether the person opened or closed the file, and otherwise nothing. */
+  folds: ReadonlyMap<string, boolean>;
+  fold: (key: string, open: boolean | undefined) => void;
+}
+
+const markKey = ({ range }: Pick<Look, "range">, key: string) => `${range}\n${key}`;
+
+function Counts({ added, removed }: { added: number | null; removed: number | null }) {
+  return (
+    <span className="ml-auto flex shrink-0 gap-2 font-code text-meta">
+      {added ? <span className="text-diff-add-fg">+{count(added)}</span> : null}
+      {removed ? <span className="text-diff-del-fg">−{count(removed)}</span> : null}
+    </span>
+  );
+}
+
+function FileName({ path }: { path: string }) {
+  const { name, folder } = splitPath(path);
+  return (
+    <span className="flex min-w-0 items-baseline gap-1.5">
+      <span className="shrink-0 font-medium">
+        <PathText text={name} />
+      </span>
+      {folder ? (
+        <span className="min-w-0 truncate text-meta text-muted">
+          <PathText text={folder} />
+        </span>
+      ) : null}
+    </span>
+  );
+}
+
+function FileSection({
+  file,
+  look,
+  element,
+}: {
+  file: Shown;
+  look: Look;
+  element: RefObject<HTMLElement | null>;
+}) {
+  const { seen, ignoreWhitespace } = look;
+  const key = markKey(look, file.key);
+  const mark = useMark(seen, key);
+  const view = ignoreWhitespace ? "no whitespace " : "all ";
+  const isOutdated = !!mark?.startsWith(view) && !!file.stamp && mark !== view + file.stamp();
+  const isSeen = mark !== undefined && !isOutdated;
+  useEffect(() => {
+    if (isOutdated) seen.forget(key);
+  }, [isOutdated, seen, key]);
+  const open = look.folds.get(file.key) ?? !isSeen;
+  const marked = useRef(false);
+  useLayoutEffect(() => {
+    if (marked.current) element.current?.scrollIntoView?.({ block: "nearest" });
+    marked.current = false;
+  }, [isSeen, element]);
+  return (
+    <section
+      ref={element}
+      id={sectionId(file.key)}
+      data-path={file.fullPath ?? file.path}
+      aria-label={plainText(file.path) + (file.note ? ", " + file.note : "")}
+      className="min-w-0 [contain-intrinsic-block-size:auto_24rem] [content-visibility:auto]"
+    >
+      <div className="sticky top-0 z-10 flex h-8 items-center border-b border-line bg-sheet pr-2">
+        <button
+          type="button"
+          aria-expanded={open}
+          title={file.fullPath && plainText(file.fullPath)}
+          onClick={() => look.fold(file.key, !open)}
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-3 text-left text-small hover:bg-hover"
+        >
+          <ChevronRight
+            aria-hidden
+            className={cx("size-3 shrink-0 text-muted", open && "rotate-90")}
+          />
+          <FileName path={file.path} />
+          {file.note ? <span className="shrink-0 text-meta text-muted">{file.note}</span> : null}
+          <Counts added={file.added} removed={file.removed} />
+        </button>
+        {file.stamp ? (
+          <IconButton
+            label="Seen"
+            tooltip={isSeen ? "Seen" : "Mark as seen"}
+            icon={isSeen ? <Check /> : <Eye />}
+            pressed={isSeen}
+            onPressedChange={(pressed) => {
+              marked.current = pressed;
+              look.fold(file.key, undefined);
+              if (pressed) seen.mark(key, view + file.stamp!());
+              else seen.forget(key);
+            }}
+          />
+        ) : null}
+      </div>
+      {open ? file.body : null}
+    </section>
+  );
+}
+
+function RecordedSection({ file, look }: { file: Shown; look: Look }) {
+  const { element, drawn } = useDrawn(look.filling, file.key);
+  const shown = drawn ? file : { ...file, body: <Status>Reading the diff…</Status> };
+  return <FileSection file={shown} look={look} element={element} />;
+}
+
+/** The list of files, which is what scrolls. */
+function Scroller({ children }: { children: ReactNode }) {
+  const [root, setRoot] = useState<HTMLElement | null>(null);
+  return (
+    <div ref={setRoot} className="min-h-0 min-w-0 flex-1 overflow-y-auto">
+      <ScrollRootContext value={root}>{root && children}</ScrollRootContext>
+    </div>
+  );
+}
+
+const sectionId = (key: string) => "changes-" + encodeURIComponent(key);
+
+function ListedFile({ file, look }: { file: Shown; look: Look }) {
+  const isSeen = useMark(look.seen, markKey(look, file.key)) !== undefined;
+  return (
+    <button
+      type="button"
+      title={plainText(file.fullPath ?? file.path)}
+      onClick={() =>
+        document.getElementById(sectionId(file.key))?.scrollIntoView({ block: "start" })
+      }
+      className={cx(
+        "flex h-7 shrink-0 items-center gap-1 px-3 text-left text-small hover:bg-hover",
+        isSeen && "text-muted",
+      )}
+    >
+      <span className="min-w-0 truncate">
+        <PathText text={splitPath(file.path).name} />
+      </span>
+      {file.note ? <span className="shrink-0 text-meta text-muted">{file.note}</span> : null}
+      {isSeen ? <Check role="img" aria-label="Seen" className="ml-auto size-3 shrink-0" /> : null}
+    </button>
+  );
+}
+
+function FileList({ files, look }: { files: readonly Shown[]; look: Look }) {
+  return (
+    <nav
+      aria-label="Changed files"
+      className="flex w-44 shrink-0 flex-col overflow-y-auto border-r border-line py-1"
+    >
+      {files.map((file) => (
+        <ListedFile key={file.key} file={file} look={look} />
+      ))}
+    </nav>
+  );
+}
+
+function Status({ children }: { children: ReactNode }) {
+  return (
+    <p role="status" className="px-3 py-2 text-muted">
+      {children}
+    </p>
+  );
+}
+
+function Failure({ text, retry }: { text: string; retry: () => void }) {
+  return (
+    <div role="alert" className="flex flex-col items-start gap-2 px-3 py-2">
+      <p className="text-error">{text}</p>
+      <Button onClick={retry}>Try again</Button>
+    </div>
+  );
+}
+
+type DiffLook = Pick<Look, "wrap" | "split" | "comments">;
+
+function ChangeDiffs({
+  path,
+  shown,
+  changes,
+  look,
+}: {
+  path: string;
+  shown: string;
+  changes: readonly FileChange[];
+  look: DiffLook;
+}) {
+  const drawn = useMemo(
+    () =>
+      changes.map((change) =>
+        change.binary
+          ? {
+              instead: <p className="px-3 py-1 text-small text-muted">A binary file changed.</p>,
+            }
+          : { hunks: shownHunks(change.hunks), linesOmitted: change.linesOmitted },
+      ),
+    [changes],
+  );
+  return (
+    <CommentedDiffs
+      path={shown}
+      file={path}
+      changes={drawn}
+      comments={look.comments}
+      wrap={look.wrap}
+      split={look.split}
+    />
+  );
+}
+
+function shownFromChanges(
+  path: string,
+  changes: readonly FileChange[],
+  look: DiffLook,
+  folder: string | null,
+): Shown {
+  const { added, removed } = lineCounts(changes.flatMap((change) => change.hunks ?? []));
+  const shown = pathInside(path, folder);
+  return {
+    key: path,
+    path: shown,
+    fullPath: shown === path ? undefined : path,
+    note: changes.length > 1 ? `${count(changes.length)} edits` : undefined,
+    added,
+    removed,
+    stamp: () =>
+      changes
+        .map((one) => one.change + (one.binary ? "" : stampOf(one.hunks, one.linesOmitted)))
+        .join(","),
+    body: <ChangeDiffs path={path} shown={shown} changes={changes} look={look} />,
+  };
+}
+
+interface Arranged {
+  setKeys: (keys: readonly string[]) => void;
+}
+
+function Files({
+  files,
+  look,
+  list,
+  arranged,
+  before,
+  after,
+}: {
+  files: readonly Shown[];
+  look: Look;
+  list: boolean;
+  arranged: Arranged;
+  before?: ReactNode;
+  after?: ReactNode;
+}) {
+  const keys = files.map((file) => file.key).join("\n");
+  const { setKeys } = arranged;
+  useEffect(() => setKeys(keys ? keys.split("\n") : []), [keys, setKeys]);
+  return (
+    <div className="flex min-h-0 flex-1">
+      {list && files.length > 0 ? <FileList files={files} look={look} /> : null}
+      <Scroller>
+        {before}
+        {files.map((file) => (
+          <RecordedSection key={file.key} file={file} look={look} />
+        ))}
+        {after}
+      </Scroller>
+    </div>
+  );
+}
+
+function Recorded({
+  session,
+  range,
+  look,
+  list,
+  arranged,
+  showUncommitted,
+}: {
+  session: Session;
+  range: "session" | "turn";
+  look: Look;
+  list: boolean;
+  arranged: Arranged;
+  showUncommitted: () => void;
+}) {
+  const { view, feed, loadOlder, loadAll } = useFeed(session.id);
+  const folder = useSessionFolder(session);
+  const { timeline, loadingOlder } = view;
+  const { edits, retry: retryEdits } = useEarlierEdits(session.id, feed, view, range === "session");
+  const wanted =
+    range === "session"
+      ? edits.kind === "unsupported"
+      : !timeline.items.some((item) => item.kind === "user");
+  const load = range === "session" ? loadAll : loadOlder;
+  const { failed, retry } = useEarlier(timeline, loadingOlder, wanted, load);
+  if (failed || edits.kind === "failed")
+    return (
+      <Failure
+        text="Could not read the earlier conversation."
+        retry={failed ? retry : retryEdits}
+      />
+    );
+  if (!timeline.loaded || edits.kind === "reading" || (wanted && timeline.hasOlder))
+    return <Status>Reading changes…</Status>;
+  const earlier = edits.kind === "read" ? edits : undefined;
+  const recorded = recordedChanges(
+    earlier?.items.length ? withEarlier(earlier.items, timeline.versions) : timeline.items,
+    range,
+  );
+  const files = recorded.files.map((file) =>
+    shownFromChanges(file.path, file.changes, look, folder),
+  );
+  const commands =
+    recorded.commandsRan || earlier?.commandsRan ? (
+      <p className="px-3 py-1.5 text-small text-muted">
+        Files changed by commands are not listed here.{" "}
+        <button type="button" className="text-accent hover:underline" onClick={showUncommitted}>
+          See Not committed
+        </button>
+      </p>
+    ) : null;
+  const omitted = recorded.omitted ? (
+    <p className="px-3 py-1.5 text-small text-muted">
+      {count(recorded.omitted)} more {recorded.omitted === 1 ? "change" : "changes"} not shown
+    </p>
+  ) : null;
+  if (files.length === 0)
+    return (
+      <>
+        <p className="px-3 py-2 text-muted">
+          {range === "turn" ? "No edits in the last turn" : "No changes yet"}
+        </p>
+        {commands}
+      </>
+    );
+  return (
+    <Files
+      files={files}
+      look={look}
+      list={list}
+      arranged={arranged}
+      before={commands}
+      after={omitted}
+    />
+  );
+}
+
+type DiffRead =
+  | { kind: "reading" }
+  | { kind: "failed"; message: string }
+  | { kind: "gone" }
+  | { kind: "read"; result: GitDiff };
+
+const diffReadsAtOnce = 8;
+const diffFilesPerRequest = 16;
+
+const isFromConnection = (outcome: Outcome<unknown>) => !outcome.ok && !outcome.failure.code;
+
+const sameDiff = (a: DiffRead, b: DiffRead) =>
+  a.kind === "read" && b.kind === "read" && JSON.stringify(a.result) === JSON.stringify(b.result);
+
+function useDiff(
+  session: string,
+  request: DiffRequest,
+  asOf: object | null,
+  diffs: DiffBatcher,
+  { seen, drawn }: { seen: boolean; drawn: boolean },
+) {
+  const [read, setRead] = useState<{ key: string; value: DiffRead }>();
+  const [attempt, setAttempt] = useState(0);
+  const asked = JSON.stringify(request);
+  const key = JSON.stringify([asked, attempt]);
+  const inView = useRef(seen);
+  useEffect(() => {
+    inView.current = seen;
+  }, [seen]);
+  useEffect(() => {
+    if (!drawn || asOf === null) return;
+    let live = true;
+    const gone = new AbortController();
+    void diffs.read(session, JSON.parse(asked) as DiffRequest, gone.signal).then((outcome) => {
+      if (!live) return;
+      const value: DiffRead = outcome.ok
+        ? { kind: "read", result: outcome.value }
+        : outcome.failure.code === errorCode.notFound
+          ? { kind: "gone" }
+          : { kind: "failed", message: outcome.failure.message };
+      const show = () =>
+        setRead((before) => {
+          const keeps =
+            before?.key === key &&
+            (sameDiff(before.value, value) ||
+              (before.value.kind === "read" && isFromConnection(outcome)));
+          return keeps ? before : { key, value };
+        });
+      if (inView.current) show();
+      else startTransition(show);
+    });
+    return () => {
+      live = false;
+      gone.abort();
+    };
+  }, [session, asked, key, asOf, diffs, drawn]);
+  return {
+    read: read?.key === key ? read.value : ({ kind: "reading" } as const),
+    retry: () => setAttempt((n) => n + 1),
+  };
+}
+
+function LinesOfFile({
+  path,
+  hunks,
+  linesOmitted,
+  look,
+}: {
+  path: string;
+  hunks: readonly Hunk[];
+  linesOmitted: number | undefined;
+  look: DiffLook;
+}) {
+  const changes = useMemo(() => [{ hunks, linesOmitted }], [hunks, linesOmitted]);
+  return (
+    <CommentedDiffs
+      path={path}
+      file={plainText(path)}
+      changes={changes}
+      comments={look.comments}
+      wrap={look.wrap}
+      split={look.split}
+    />
+  );
+}
+
+const noChange = <p className="px-3 py-1 text-small text-muted">No changes here now.</p>;
+
+function contentOf(
+  result: GitDiff,
+  path: string,
+  look: DiffLook,
+): Pick<Shown, "added" | "removed" | "stamp" | "body"> {
+  const content = diffContent(result);
+  switch (content.kind) {
+    case "lines":
+      return {
+        added: content.added,
+        removed: content.removed,
+        stamp: () => stampOf(content.hunks, content.linesOmitted),
+        body: (
+          <LinesOfFile
+            path={path}
+            hunks={content.hunks}
+            linesOmitted={content.linesOmitted}
+            look={look}
+          />
+        ),
+      };
+    case "hidden":
+      return {
+        added: content.added,
+        removed: content.removed,
+        body: <p className="px-3 py-1 text-small text-muted">{hiddenDiffText[content.reason]}</p>,
+      };
+    case "empty":
+      return {
+        added: null,
+        removed: null,
+        stamp: () => content.change,
+        body: (
+          <p className="px-3 py-1 text-small text-muted">
+            {content.change === "added" ? "An empty file is added." : "An empty file is deleted."}
+          </p>
+        ),
+      };
+    case "renamed":
+      return {
+        added: null,
+        removed: null,
+        stamp: () => `renamed ${content.oldPath}`,
+        body: (
+          <p className="px-3 py-1 text-small text-muted">
+            Renamed from <PathText text={content.oldPath} />, with no changes to its lines.
+          </p>
+        ),
+      };
+    case "no-change":
+      return { added: null, removed: null, body: noChange };
+  }
+}
+
+function RowSection({
+  session,
+  row,
+  freshStatus,
+  look,
+}: {
+  session: string;
+  row: FileRow;
+  freshStatus: GitStatus | null;
+  look: Look;
+}) {
+  const staged = row.list === "staged";
+  const request: DiffRequest = {
+    path: row.path,
+    ...(staged && row.oldPath !== undefined ? { oldPath: row.oldPath } : {}),
+    side: staged ? "staged" : "unstaged",
+    ...(look.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+  };
+  return (
+    <DiffSection
+      session={session}
+      request={request}
+      asOf={freshStatus}
+      sectionKey={row.key}
+      note={staged ? "Staged" : row.entry.kind === "untracked" ? "New" : undefined}
+      look={look}
+    />
+  );
+}
+
+function DiffSection({
+  session,
+  request,
+  asOf,
+  sectionKey,
+  note,
+  look,
+}: {
+  session: string;
+  request: DiffRequest;
+  asOf: object | null;
+  sectionKey: string;
+  note?: string;
+  look: Look;
+}) {
+  const { filling } = look;
+  const { element, seen, drawn } = useDrawn(filling, sectionKey);
+  const { read, retry } = useDiff(session, request, asOf, look.diffs, { seen, drawn });
+  const busy = drawn && read.kind === "reading";
+  useEffect(() => {
+    if (!busy) return;
+    filling.start(sectionKey);
+    return () => filling.done(sectionKey);
+  }, [filling, sectionKey, busy]);
+  const shown = read.kind === "read" ? contentOf(read.result, request.path, look) : null;
+  const file: Shown = {
+    key: sectionKey,
+    path: request.path,
+    note,
+    added: shown?.added ?? null,
+    removed: shown?.removed ?? null,
+    stamp: shown?.stamp,
+    body:
+      read.kind === "reading" ? (
+        <Status>Reading the diff…</Status>
+      ) : read.kind === "failed" ? (
+        <Failure text={read.message} retry={retry} />
+      ) : (
+        (shown?.body ?? noChange)
+      ),
+  };
+  return <FileSection file={file} look={look} element={element} />;
+}
+
+function useFolderStatus(session: Session, branch: string | undefined) {
+  const source = useGitSource();
+  const store = gitStoreFor(source, session.id, branch);
+  const readStatus = () => store.getSnapshot().status;
+  const status = useSyncExternalStore(store.subscribe, readStatus, readStatus);
+  const running = agentRunning(session);
+  useEffect(() => store.attach({ showsMessage: false }), [store]);
+  useEffect(() => store.observeSession(running), [store, running]);
+  const last =
+    status.kind === "shown" ? status.status : status.kind === "failed" ? status.lastShown : null;
+  const [known] = useState(last);
+  const freshStatus = status.kind === "shown" && last === known ? null : last;
+  const isRead = status.kind === "failed" || freshStatus !== null;
+  return { store, status, last, freshStatus, isRead };
+}
+
+function Uncommitted({
+  session,
+  branch,
+  look,
+  list,
+  arranged,
+}: {
+  session: Session;
+  branch?: string;
+  look: Look;
+  list: boolean;
+  arranged: Arranged;
+}) {
+  const { store, status, last, freshStatus } = useFolderStatus(session, branch);
+  const repository = last?.repository;
+  const lists = repository ? fileLists(repository) : null;
+  const rows = lists ? [...lists.conflicts, ...lists.staged, ...lists.changes] : [];
+  const keys = rows.map((row) => row.key).join("\n");
+  const { setKeys } = arranged;
+  useEffect(() => setKeys(keys ? keys.split("\n") : []), [keys, setKeys]);
+  if (status.kind === "failed" && !last)
+    return <Failure text={status.failure.message} retry={store.retry} />;
+  if (!last) return <Status>Reading changes…</Status>;
+  if (repository === null || repository === undefined)
+    return <p className="px-3 py-2 text-muted">This folder is not a Git repository.</p>;
+  if (rows.length === 0) return <p className="px-3 py-2 text-muted">No changes to commit</p>;
+  const shown: Shown[] = rows.map((row) => ({
+    key: row.key,
+    path: row.path,
+    note: row.list === "staged" ? "Staged" : undefined,
+    added: null,
+    removed: null,
+    body: null,
+  }));
+  return (
+    <div className="flex min-h-0 flex-1">
+      {list ? <FileList files={shown} look={look} /> : null}
+      <Scroller>
+        {rows.map((row) => (
+          <RowSection
+            key={row.key}
+            session={session.id}
+            row={row}
+            freshStatus={freshStatus}
+            look={look}
+          />
+        ))}
+      </Scroller>
+    </div>
+  );
+}
+
+type BaseRead =
+  | { kind: "reading" }
+  | { kind: "failed"; message: string }
+  | { kind: "read"; files: BaseFiles };
+
+function AgainstBase({
+  session,
+  branch,
+  look,
+  list,
+  arranged,
+}: {
+  session: Session;
+  branch?: string;
+  look: Look;
+  list: boolean;
+  arranged: Arranged;
+}) {
+  const source = useGitSource();
+  const { freshStatus, isRead } = useFolderStatus(session, branch);
+  const [attempt, setAttempt] = useState(0);
+  const [read, setRead] = useState<{ key: string; value: BaseRead }>();
+  const key = session.id + "\n" + attempt;
+  useEffect(() => {
+    if (!isRead) return;
+    let live = true;
+    void source.baseFiles(session.id).then((outcome) => {
+      if (!live) return;
+      const value: BaseRead = outcome.ok
+        ? { kind: "read", files: outcome.value }
+        : { kind: "failed", message: outcome.failure.message };
+      setRead((before) =>
+        before?.key === key && before.value.kind === "read" && isFromConnection(outcome)
+          ? before
+          : { key, value },
+      );
+    });
+    return () => {
+      live = false;
+    };
+  }, [source, session.id, key, isRead, freshStatus]);
+  const value: BaseRead = read?.key === key ? read.value : { kind: "reading" };
+  const files = value.kind === "read" ? value.files.files : [];
+  const keys = files.map((file) => file.path).join("\n");
+  const { setKeys } = arranged;
+  useEffect(() => setKeys(keys ? keys.split("\n") : []), [keys, setKeys]);
+  if (value.kind === "reading") return <Status>Reading changes…</Status>;
+  if (value.kind === "failed")
+    return <Failure text={value.message} retry={() => setAttempt((n) => n + 1)} />;
+  const { base, more } = value.files;
+  if (base === null)
+    return <p className="px-3 py-2 text-muted">This repository names no default branch.</p>;
+  if (files.length === 0)
+    return (
+      <p className="px-3 py-2 text-muted">
+        No changes against <PathText text={base} />
+      </p>
+    );
+  const shown: Shown[] = files.map((file) => ({
+    key: file.path,
+    path: file.path,
+    added: null,
+    removed: null,
+    body: null,
+  }));
+  return (
+    <div className="flex min-h-0 flex-1">
+      {list ? <FileList files={shown} look={look} /> : null}
+      <Scroller>
+        <p className="px-3 py-1.5 text-small text-muted">
+          Compared with where this branch left <PathText text={base} />, uncommitted edits and new
+          files included.
+        </p>
+        {files.map((file) => (
+          <DiffSection
+            key={file.path}
+            session={session.id}
+            request={{
+              path: file.path,
+              side: "base",
+              ...(look.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+            }}
+            asOf={value.files}
+            sectionKey={file.path}
+            note={
+              file.change === "added" ? "New" : file.change === "deleted" ? "Deleted" : undefined
+            }
+            look={look}
+          />
+        ))}
+        {more ? <p className="px-3 py-1.5 text-small text-muted">More files differ.</p> : null}
+      </Scroller>
+    </div>
+  );
+}
+
+const rangeItems = changeRanges.map((range) => ({ value: range, label: rangeLabels[range] }));
+
+export function ChangesView({ session, branch }: { session: Session; branch?: string }) {
+  const asked = useReveal();
+  const reveal = asked?.session === session.id ? asked : null;
+  const [range, setRange] = useState<ChangeRange>(reveal?.range ?? "session");
+  const [shownReveal, setShownReveal] = useState<Reveal | null>(null);
+  const body = useRef<HTMLDivElement>(null);
+  const [folds, setFolds] = useState<Look["folds"]>(new Map());
+  const fold = useCallback(
+    (key: string, open: boolean | undefined) =>
+      setFolds((now) => {
+        const next = new Map(now);
+        if (open === undefined) next.delete(key);
+        else next.set(key, open);
+        return next;
+      }),
+    [],
+  );
+  const foldAll = (open: boolean) => setFolds(new Map(keys.current.map((key) => [key, open])));
+  if (reveal && reveal !== shownReveal) {
+    setShownReveal(reveal);
+    setRange(reveal.range);
+  }
+  useEffect(() => {
+    if (!reveal) return;
+    const find = () =>
+      [...(body.current?.querySelectorAll<HTMLElement>("section[data-path]") ?? [])].find(
+        (section) => section.dataset.path === reveal.path,
+      );
+    const show = () => {
+      const section = find();
+      if (!section) return false;
+      fold(decodeURIComponent(section.id.slice("changes-".length)), true);
+      section.scrollIntoView?.({ block: "start" });
+      section.querySelector("button")?.focus({ preventScroll: true });
+      revealed(reveal);
+      return true;
+    };
+    if (show()) return;
+    const watcher = new MutationObserver(() => {
+      if (show()) watcher.disconnect();
+    });
+    if (body.current) watcher.observe(body.current, { childList: true, subtree: true });
+    return () => watcher.disconnect();
+  }, [reveal, fold]);
+  const [wrap, setWrap] = useSavedSetting("changes.wrap");
+  const comments = commentsOf(session.id);
+  const [split, setSplit] = useState(false);
+  const [ignoreWhitespace, setIgnoreWhitespace] = useState(false);
+  const [list, setList] = useState(true);
+  const source = useGitSource();
+  const [diffs, setDiffs] = useState(() => ({
+    source,
+    batcher: createDiffBatcher(source, createQueue(diffReadsAtOnce), diffFilesPerRequest),
+  }));
+  if (diffs.source !== source)
+    setDiffs({
+      source,
+      batcher: createDiffBatcher(source, createQueue(diffReadsAtOnce), diffFilesPerRequest),
+    });
+  const keys = useRef<readonly string[]>([]);
+  const [arranged] = useState<Arranged>(() => ({
+    setKeys: (next) => {
+      keys.current = next;
+    },
+  }));
+  const [filling] = useState(() => new Filling());
+  const look: Look = {
+    comments,
+    filling,
+    diffs: diffs.batcher,
+    wrap,
+    split,
+    ignoreWhitespace,
+    range,
+    seen: seenFilesOf(session.id),
+    folds,
+    fold,
+  };
+  return (
+    <div ref={body} className="flex min-h-0 flex-1 flex-col">
+      <div className="flex shrink-0 items-center gap-1 border-b border-line px-3 py-1.5">
+        <div className="w-48 min-w-0">
+          <Select
+            aria-label="Changes to show"
+            items={rangeItems}
+            value={range}
+            onValueChange={(next) => {
+              setRange(next);
+              setFolds(new Map());
+            }}
+          />
+        </div>
+        <span className="min-w-0 flex-1" />
+        <IconButton
+          label="File list"
+          icon={<PanelLeft />}
+          pressed={list}
+          onPressedChange={setList}
+        />
+        {range === "uncommitted" || range === "base" ? (
+          <IconButton
+            label="Ignore whitespace"
+            icon={<Space />}
+            pressed={ignoreWhitespace}
+            onPressedChange={setIgnoreWhitespace}
+          />
+        ) : null}
+        <IconButton
+          label="Side by side"
+          icon={<Columns2 />}
+          pressed={split}
+          onPressedChange={setSplit}
+        />
+        <IconButton
+          label="Wrap lines"
+          icon={<WrapText />}
+          pressed={wrap}
+          onPressedChange={setWrap}
+        />
+        <IconButton label="Expand all" icon={<ChevronsUpDown />} onClick={() => foldAll(true)} />
+        <IconButton label="Collapse all" icon={<ChevronsDownUp />} onClick={() => foldAll(false)} />
+      </div>
+      {range === "session" || range === "turn" ? (
+        <Recorded
+          key={range}
+          session={session}
+          range={range}
+          look={look}
+          list={list}
+          arranged={arranged}
+          showUncommitted={() => setRange("uncommitted")}
+        />
+      ) : range === "base" ? (
+        <AgainstBase
+          session={session}
+          branch={branch}
+          look={look}
+          list={list}
+          arranged={arranged}
+        />
+      ) : (
+        <Uncommitted
+          session={session}
+          branch={branch}
+          look={look}
+          list={list}
+          arranged={arranged}
+        />
+      )}
+      <CommentBar key={session.id} session={session} comments={comments} />
+    </div>
+  );
+}

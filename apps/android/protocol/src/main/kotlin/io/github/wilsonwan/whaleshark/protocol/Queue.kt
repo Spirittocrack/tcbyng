@@ -1,0 +1,124 @@
+package io.github.wilsonwan.whaleshark.protocol
+
+import io.github.wilsonwan.whaleshark.protocol.ProtocolLimits as Limits
+
+/** Feature of servers that change a queued message in its place. */
+const val QUEUE_EDITS = "queue-edits"
+
+/** Feature of servers that move a queued message, send it during a turn and put it back. */
+const val QUEUE_ACTIONS = "queue-actions"
+
+/** Feature of servers that take a message with a key only once, however often it is sent. */
+const val MESSAGE_KEYS = "message-keys"
+
+enum class Delivery(val wire: String) {
+    START("start"),
+    STEER("steer"),
+    QUEUE("queue"),
+}
+
+enum class AttachmentKind {
+    IMAGE,
+    FILE,
+    AUDIO,
+}
+
+data class Attachment(
+    val id: String,
+    val kind: AttachmentKind,
+    val name: String,
+    val size: Long,
+    val mediaType: String?,
+    /** The length of a recording's sound, in milliseconds; null for other kinds. */
+    val durationMs: Long? = null,
+)
+
+data class QueueEntry(
+    val id: String,
+    val kind: String,
+    val text: String,
+    val at: Long,
+    val attachments: List<Attachment>,
+    /** The session that sent it, or null for the person. */
+    val from: String? = null,
+)
+
+/** What the server queued for a subagent: the report of its turn, or its [question]. */
+data class SubagentWord(val title: String, val question: Boolean)
+
+private const val WORD_START = "Subagent \""
+
+/** Null for every other entry. */
+fun QueueEntry.subagentWord(): SubagentWord? {
+    if (from == null || !text.startsWith(WORD_START)) return null
+    val closing = "\" ($from) "
+    val end = text.indexOf(closing)
+    if (end == -1) return null
+    val title = text.substring(WORD_START.length, end)
+    val at = end + closing.length
+    return when {
+        text.startsWith("ended its turn: ", at) -> SubagentWord(title, question = false)
+        text.startsWith("is waiting for an answer to question ", at) ->
+            SubagentWord(title, question = true)
+        else -> null
+    }
+}
+
+internal val queueId = Regex("[A-Za-z0-9-]{1,${Limits.MAX_QUEUE_ENTRY_ID_LENGTH}}")
+private val attachmentId = Regex("[A-Za-z0-9-]{1,${Limits.MAX_ATTACHMENT_ID_LENGTH}}")
+internal val imageTypes = setOf("image/png", "image/jpeg", "image/gif", "image/webp")
+
+internal fun Fields.attachments(): List<Attachment> {
+    if ("attachments" !in json) return emptyList()
+    return list("attachments", read = ::readAttachment)
+}
+
+internal fun readAttachment(f: Fields): Attachment {
+    val id = f.string("id")
+    if (!attachmentId.matches(id)) invalid(f.at("id"), "invalid attachment id")
+    val type = f.orNull("mediaType", ::readString)
+    val kind = f.enum<AttachmentKind>("kind")
+    val allowed = if (kind == AttachmentKind.AUDIO) setOf("audio/wav") else imageTypes
+    if (type != null && type !in allowed) invalid(f.at("mediaType"), "unknown media type")
+    return Attachment(
+        id,
+        kind,
+        f.text("name", Limits.MAX_ATTACHMENT_NAME_LENGTH),
+        f.count("size"),
+        type,
+        if (kind == AttachmentKind.AUDIO) f.count("durationMs") else null,
+    )
+}
+
+internal fun readQueueEntry(f: Fields): QueueEntry {
+    val id = f.string("id")
+    if (!queueId.matches(id)) invalid(f.at("id"), "invalid queue entry id")
+    val attachments = f.attachments()
+    val text = f.string("text")
+    if (!validMessage(text, attachments.isNotEmpty())) invalid(f.at("text"), "invalid message")
+    return QueueEntry(
+        id,
+        f.text("kind", Limits.MAX_QUEUE_ENTRY_KIND_LENGTH),
+        text,
+        f.count("at"),
+        attachments,
+        f.optional("from") { _, _ ->
+            f.fields("from").text("session", Limits.MAX_ENTITY_ID_LENGTH)
+        },
+    )
+}
+
+internal fun validAttachmentIds(ids: List<String>) =
+    ids.size <= Limits.MAX_MESSAGE_ATTACHMENTS &&
+        ids.all(attachmentId::matches) &&
+        ids.distinct().size == ids.size
+
+fun validAttachments(attachments: List<Attachment>) =
+    validAttachmentIds(attachments.map { it.id }) &&
+        attachments.all {
+            val max =
+                if (it.kind == AttachmentKind.IMAGE) Limits.MAX_IMAGE_BYTES
+                else Limits.MAX_FILE_BYTES
+            it.size in 0L..max.toLong()
+        } &&
+        attachments.sumOf { it.size } <= Limits.MAX_MESSAGE_ATTACHMENT_BYTES

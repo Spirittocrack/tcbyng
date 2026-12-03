@@ -1,0 +1,201 @@
+# Get started
+
+This page uses the desktop app. With only a phone, start with
+[Connect your phone](connect-your-phone.md) and come back for the
+[first session](#start-a-session).
+
+First [install the app](../README.md#install) for your system. It opens **Getting started** the first
+time, with the steps below. Press **Set up later** to leave it. **Help**, then **Getting started**,
+opens it again.
+
+## 1. Computer
+
+Agents work in a server. This step is not there when the server runs already.
+
+**On Linux**, press **Install the server** and confirm. The server starts now, and again each time
+the computer starts. It keeps working when you close the app.
+
+If the app does not open and a terminal shows **Cannot mount AppImage**, install the `fuse3` package,
+for example with `sudo apt install fuse3`.
+
+**On Windows**, the server runs in Linux, which you add once. Press **Set up Linux on this
+computer**; [Linux on Windows](#linux-on-windows) says what that does. Then press **Install the
+server** and confirm. It is downloaded, and starts each time you open the app. If you have more than
+one Linux system, choose one under **Linux system**.
+
+- If the app says that systemd is off, press **Turn it on**. This restarts that Linux system, so save
+  your work in it first. Windows does not restart.
+- When you close the app, agents that are working finish first. Then the server stops. Automations do
+  not run while the app is closed or Windows sleeps, and
+  [your phone](connect-your-phone.md#a-windows-computer) cannot connect. The app can also
+  [keep running when you close its window](connect-your-phone.md#keep-whaleshark-running).
+
+Do you have a Linux computer as well? You can [connect to it](connect-a-computer.md) instead.
+
+## 2. Agents
+
+Choose an agent that says **Ready**. New sessions start with it. One is enough.
+
+If none is ready:
+
+1. Press **Install** on the agent you want, and wait until it is there.
+2. Press **Sign in** in the same place, and do what it shows. It closes when the agent is ready.
+
+You need an account with the company that makes the agent. [Agents](agents.md) says more.
+
+## 3. Permissions
+
+Choose how much agents may do without asking. **Full access** is chosen at first, which means that they
+never ask. That is quickest, and right for a folder that you can restore with Git. Choose **Ask for
+everything**, if the agent has it, when there is no copy of the files, or when you want to see each
+step first. You can change this later in **Settings**, then **Sessions**, and for each session.
+
+## 4. Look
+
+Choose light, dark, or the look of your system, and how large everything and the messages are.
+
+## 5. GitHub
+
+Whaleshark uses GitHub for pull requests, checks and publishing.
+
+If you are not signed in, press **Sign in**, then **Get a code**. Press **Open GitHub** and enter the
+code there. Press **Skip** if you do not use GitHub.
+
+Signing in uses [GitHub's own tool](https://cli.github.com) on the computer with the server. If that
+computer has none, Whaleshark downloads it first, about 15 MB, and keeps it in its own folder there.
+If the step shows a command in place of **Sign in**, run that in a terminal, then press
+**Check again**.
+
+## 6. Notifications
+
+Whaleshark can tell you when an agent asks something, finishes or fails. Press **Send a test** to see
+whether your system shows it.
+
+You can answer in the notification where your system shows buttons in it. **Deny** is there for every
+approval. **Allow** is there only when the notification shows all of what the agent wants to do, so a
+long command, or a change of files, has to be opened first. On Windows and macOS you can also write
+the answer to a question there. Several
+files that wait together have no buttons there: press the notification to see each file.
+
+Your devices also tell each other what changed on your computers: when a device was let in, another
+computer became [the hub](hub.md), an MCP server was shared through the hub, or guest links were
+switched on. That is one quiet notice, with the names of the computers. The app in which you did it
+yourself shows none.
+
+## 7. Folder
+
+Agents work in a folder on the computer with the server. Here you add the first one.
+
+- **Git folders on this computer** lists the Git folders that Whaleshark finds in your home folder and
+  in usual places there, such as `code`, `projects` and `Documents`. Tick the ones you want. Nothing
+  is added until you press **Add it and start**. On Windows, **In Windows** below it lists the ones
+  in your Windows folders, such as `Documents`, `Desktop` and `source\repos`. Agents and Git are
+  slower in those.
+- **Make a new folder** is for something that you start from nothing. Type a name and press **Make
+  folder**. The empty folder goes into `projects` in your home folder, or press **Change…** and
+  choose another place. If the computer has Git, the new folder uses it from the start.
+- **Another folder or repository** opens **Add folder**. See [Add a folder](#add-a-folder).
+
+The agent can change the files in this folder. Use Git, or keep a copy, so that you can go back.
+
+Then press **Start**.
+
+## Add a folder
+
+Press **Add folder**. You also find it in the folder choice of **New session**, and in the command
+search under "github" or "clone". One field takes a folder or a repository, and a new session in it
+opens when it is added.
+
+- Before you type, it shows the folders where agents worked before, then what is in the place for
+  new folders.
+- Type a part of a name to find a folder or one of your repositories on GitHub. If there is no such
+  folder, **Make a new folder** makes it.
+- Type a path, such as `~/work/notes`, for a folder anywhere on the computer, or press **Look
+  elsewhere** and go there. On Windows, **Choose a Windows folder…** there takes one that you see in
+  File Explorer. Agents and Git are much slower there than in a folder in Linux, so a clone is the
+  better start for a lot of code.
+- Type `owner/name`, or paste an address, for any repository on GitHub. You see what it is, and
+  whether it is private or public. Press it to clone it. An address on another Git host works too.
+- What is **Already added** opens in place of a second copy.
+- If you are not signed in to GitHub, press **Sign in to GitHub** there. A public repository needs no
+  sign-in.
+
+New folders and clones go into `projects` in your home folder. To use another one, go to **Settings**,
+**Folders**, **New folders** and press **Change…**. Each computer has its own.
+
+You can close the window while a repository is cloned: the sidebar shows how far it is, with
+**Cancel**, and says why if it fails, with **Try again**. When it is done, the folder is chosen for
+your next session.
+
+If the folder holds settings or instructions for agents, Whaleshark asks **Trust this folder?**. Press
+**Trust** only if you know where the folder comes from. A folder without them asks nothing.
+
+A private repository is cloned with the GitHub sign-in of that computer. If GitHub's tool there is
+set to SSH, your SSH key is used.
+
+## One folder on several computers
+
+Connected to more than one computer, you add a folder once. Under **Repositories also on**, tick the computers
+that get it too. Each uses its own copy if it has one already, and clones the repository if not. One
+that is off gets it when it is back.
+
+A folder that is on several computers is one line everywhere in the app. It is the same folder when
+it comes from the same Git address. Without one, the name decides: if two such folders
+only share a name, choose **These are different folders** in the menu of the folder.
+
+In **Settings**, **Folders**, press a folder to see its computers, to add it to another one, or to
+all with **Add everywhere**. Choose one computer at the top to add what your others have. A new name
+counts for all computers. Whether you trust the folder is decided on each computer. When you remove a
+folder, choose from which computers. It leaves Whaleshark, and stays on the disk.
+
+## The page of a folder
+
+Each folder has a page with its sessions and **New session here**. To open it, press the name of the
+folder above a session, or choose **Go to folder…** in the command palette.
+
+Under **New sessions here** you choose how sessions in this folder start: the agent and model, the
+permissions, whether they work in a new worktree, and whether agents may use the folder's own
+settings and hooks. Its name, its icon and **Remove folder…** are in the menu at the top.
+
+On several computers, the name, the icon, the agent and model, and the worktree are the same
+everywhere. Permissions and the folder's own settings and hooks stay with each computer. **Add**
+brings the folder to a computer that does not have it yet.
+
+## Start a session
+
+1. **Start** opens a new session in your folder. Later, press **New session** and choose a folder.
+2. Write what you want, for example: "Explain what this code does. Do not change anything."
+3. Press **Send**.
+4. If Whaleshark asks **Trust this folder?**, press **Trust** only if you know where the folder
+   comes from. A trusted folder may run its own agent settings and tools, and tell agents what to do.
+
+To use another agent or change what it may do, press the name of the agent and model.
+
+Next: [Working in a session](working-in-a-session.md).
+
+## Linux on Windows
+
+Windows 11 can have Linux in it. The part that does this is called WSL 2 and comes from Microsoft.
+
+Whaleshark sets it up for you:
+
+1. Press **Set up Linux on this computer**, then **Set up Linux**. This downloads about 760 MB.
+2. Press **Yes** when Windows asks for permission. It names **Windows PowerShell**, a part of Windows
+   that Whaleshark uses for this.
+3. If Windows needs a restart, save your work and press **Restart Windows**. Whaleshark opens again
+   after you sign in, and goes on by itself. It also goes on if you close it in between.
+
+This adds Ubuntu, a Linux system, with a user named after your Windows user. That user has no
+password, and Linux does not ask for one before a program changes the system. Agents run as that user,
+so they can change everything in that Linux. As in any Linux on Windows, programs in it can also reach your Windows files and start Windows programs.
+
+**You already have Linux in WSL 2?** Whaleshark uses it and sets up nothing.
+
+If Whaleshark says that virtualisation is off, it has to be turned on in the settings that the computer
+shows before Windows starts. The maker of the computer explains how. On a computer from work, ask the
+people who manage it.
+
+
+---
+
+📡 daily picks: [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

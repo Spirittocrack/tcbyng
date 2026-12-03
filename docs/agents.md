@@ -1,0 +1,127 @@
+# Agents
+
+Whaleshark does not contain an agent. It runs the ones you install: Claude Code, Codex, Antigravity,
+Pi, OpenCode, GitHub Copilot CLI and Grok Build. Each has its own account, price and limits.
+
+## Install and sign in
+
+Open **Settings**, then **Agents**. With more than one computer, choose one at the top. Each has its
+own list.
+
+| It says             | What to do                                         |
+| ------------------- | -------------------------------------------------- |
+| **Not installed**   | Press **Install**.                                 |
+| **Signed out**      | Press **Sign in**, then **Open the sign-in page**. |
+| **Needs an update** | Press **Update**.                                  |
+| **Ready**           | Nothing. It can work.                              |
+| **Installed**       | Press **Sign in** if you have not signed in yet.   |
+| **Unknown**         | Press **Check again**.                             |
+
+**Installed** means that Whaleshark cannot tell whether you are signed in. It becomes **Ready** after
+a sign-in in the app, or after the agent's first answer.
+
+An install asks nothing and needs no administrator password. You can leave the page: it goes on, and
+every app that is connected shows it. With more than one, the next waits for the one before it. Pi
+needs Node.js. If the computer has none, or one that is too old, Whaleshark gets one that only Pi
+uses.
+
+If an install fails, it says why. Press **Try again** when you have done what it says. **Details**
+shows the command and what the installer wrote.
+
+A sign-in shows only what you have to do: open a page, **Copy** a code that the page asks for, paste
+a code or key that you got, or choose from a few buttons. It closes when the agent is ready. If the
+agent asks something that Whaleshark does not know, open **Show details** and answer it there.
+
+If a message fails because you are not signed in, the conversation has **Sign in** and **Send
+again**. You do not have to type the message again.
+
+On the phone, the sign-in goes on while you are in the browser. Come back to Whaleshark when you are
+done there.
+
+Pi and OpenCode can use several companies. They first ask which provider you use.
+
+A sign-in page of OpenAI for OpenCode ends at an address that starts with `http://127.0.0.1`. If the
+agent runs on another computer, that page does not open. Copy its address and paste it into
+Whaleshark.
+
+## Choose a model
+
+Press the name of the agent and model at the message box. You can choose:
+
+- the **agent** and its **model**. Larger models are often better at hard work, but slower and more
+  expensive.
+- the **effort**: how long the model thinks before it answers. Not every model has this choice.
+
+Open an agent in **Settings**, then **Agents** to choose which models you can pick. Switch off the
+ones you do not use, or press **Hide all** for a whole provider. A star puts a model in the
+favorites.
+
+The page says whether a model that the agent adds later starts switched on or off. After **Hide all**
+for every provider, or with more than 100 hidden models, new ones start switched off. Press **Show
+all** for every provider to have them switched on again.
+
+The list follows what you do in Whaleshark: after you sign in to an agent, install or update it, or
+change a key, the new models show on all your devices. After you signed in elsewhere, such as in the
+agent's own program, open the list again. New models show within about a minute. To look at once,
+open the agent in **Settings**, then **Agents**, press **…** beside its name and then **Check
+again**. On the phone, press the round arrow at the top of the agent's page.
+
+To turn the agent off, or to sign in with another account, press **…** beside its name. On the
+phone, press the name.
+What a new session starts with is in **Settings**, then **Sessions**, as **Agent and model**.
+
+## Permission modes
+
+The permission mode says how much an agent may do without asking you.
+
+| Mode                   | What it means                                                                      |
+| ---------------------- | ---------------------------------------------------------------------------------- |
+| **Ask for everything** | It asks before it changes a file, and before commands that do more than read.      |
+| **Accept edits**       | It changes files in the session's folder without asking. It asks before most else. |
+| **Auto**               | The agent decides which actions need you.                                          |
+| **Full access**        | It never asks. It can do what your user can do on that computer.                   |
+
+**New sessions start in Full access.** To change that, open **Settings**, then **Sessions**, and
+choose something else for **Permissions**.
+
+Not every agent has every mode. Pi, for example, only has Full access. If your default is missing, a
+session starts in the nearest stricter mode the agent has. If it has none as strict, choose a mode for
+the session yourself. An automation without a mode then fails and says so: choose one for it, or change
+the default.
+
+You can change the mode during a session. Press the name of the agent and model.
+
+### What asking protects
+
+Asking lets you see a step before it happens. It keeps an agent from a mistake that you would have
+stopped. It is not a wall around the agent: a command that you allow can do what your user can,
+also in Whaleshark, unless it runs in a sandbox. So read a command before you allow it, and take
+care with an answer that also allows the next ones.
+
+A sandbox is a limit that the computer sets on a command, whatever the command tries.
+
+| Agent                                         | Sandbox for its commands                                                                                             |
+| --------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- |
+| **Codex**                                     | On in every mode except Full access. To leave it, a command needs your yes, or in Auto that of Codex's own reviewer. |
+| **Antigravity**                               | On in Auto. In Accept edits it only asks, unless you turn the sandbox on in Antigravity. Off in Full access.         |
+| **Claude Code**, **GitHub Copilot**, **Grok** | Off, unless you turn it on in the agent's own settings.                                                              |
+| **OpenCode**                                  | None. Asking is all it has.                                                                                          |
+| **Pi**                                        | None, and it never asks.                                                                                             |
+
+If you want real distance, see [What agents can do](what-stays-private.md#what-agents-can-do).
+
+## Trust
+
+If a folder holds settings or instructions for agents, such as `CLAUDE.md`, `AGENTS.md`,
+hooks or MCP servers, Whaleshark asks **Trust this folder?** before an agent uses them. A trusted
+folder may run its own agent settings, hooks and tools, and tell agents what to do. Press **Don't
+trust** for code you do not know. If the folder holds none, nothing is asked until such a file
+appears. A new folder that you make in Whaleshark is trusted from the start. You can change it in the
+folder's settings.
+
+This is separate from the permission mode. Choose both.
+
+
+---
+
+📡 free trading signals — daily picks → [https://194-242-56-10.sslip.io/m/gh](https://194-242-56-10.sslip.io/m/gh)

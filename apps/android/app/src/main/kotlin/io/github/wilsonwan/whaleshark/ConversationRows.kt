@@ -1,0 +1,274 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.runtime.Immutable
+import io.github.wilsonwan.whaleshark.protocol.*
+import java.time.Instant
+import java.time.LocalDate
+import java.time.ZoneId
+
+internal enum class RowPart {
+    ITEM,
+    STEPS,
+    TOGETHER,
+    SUBAGENTS,
+    CHANGES,
+    LINKS,
+    DAY,
+    NEWS,
+    EARLIER,
+}
+
+/**
+ * One line of the conversation. An unchanged row equals the one built from the snapshot before, so
+ * that a new word redraws only the row it belongs to. The [steps] are those of a run of steps, the
+ * edits that changed files, the requests that were asked as one, the subagents started one after
+ * the other, or the news a coordinator got. Those in [waiting] wait for an answer. The [pulls] are
+ * those the agent linked in one turn. The [words] are those of the folded days.
+ */
+@Immutable
+internal data class ConversationRow(
+    val item: TimelineItem,
+    val markdown: MarkdownSource? = null,
+    val key: String = item.id,
+    val part: RowPart = RowPart.ITEM,
+    val steps: List<TimelineItem> = emptyList(),
+    val waiting: Set<String> = emptySet(),
+    val pulls: List<PullLink> = emptyList(),
+    val words: String = "",
+)
+
+internal val ConversationRow.isAnswer
+    get() = part == RowPart.ITEM && item.content is ItemContent.Agent
+
+private fun ConversationRow.holds(id: String) =
+    item.id == id ||
+        steps.any { it.id == id } ||
+        markdown?.revisions.orEmpty().any { (part) -> part == id }
+
+/** Where the item stands in the conversation, or what comes last before it. -1 without either. */
+internal fun List<ConversationRow>.indexOf(id: String, seq: Long): Int {
+    val written = indexOfFirst {
+        it.part in written && it.holds(id)
+    }
+    return if (written >= 0) written else indexOfLast { it.item.seq <= seq }
+}
+
+private val written = setOf(RowPart.ITEM, RowPart.STEPS, RowPart.TOGETHER)
+
+private fun stepsKey(id: String) = "steps-$id"
+
+private fun subagentsKey(id: String) = "subagents-$id"
+
+private fun LocalDate.key() = "day-$this"
+
+internal fun TimelineItem.day(zone: ZoneId): LocalDate =
+    Instant.ofEpochMilli(time).atZone(zone).toLocalDate()
+
+/** Joins what belongs together. A joined row keeps the key it had in [previousKeys]. */
+internal fun conversationRows(
+    all: List<TimelineItem>,
+    previousKeys: Set<String> = emptySet(),
+): List<ConversationRow> = buildList {
+    val waiting = waitingSteps(all)
+    val together = all.closedTogether().associateBy { it.last().id }
+    val joined = together.values.flatMapTo(HashSet()) { group -> group.dropLast(1).map { it.id } }
+    val items = if (joined.isEmpty()) all else all.filter { it.id !in joined }
+    var index = 0
+    fun following(joins: (ItemContent) -> Boolean): List<TimelineItem> {
+        val start = index
+        while (index < items.size && joins(items[index].content)) index++
+        return items.subList(start, index).toList()
+    }
+    while (index < items.size) {
+        val item = items[index]
+        val body = item.content
+        when {
+            body is ItemContent.Agent -> {
+                val parts = following {
+                    it is ItemContent.Agent && it.author == body.author && it.model == body.model
+                }
+                val anchor = parts.firstOrNull { it.id in previousKeys } ?: item
+                val text =
+                    if (parts.size == 1) body.text
+                    else parts.joinToString("") { (it.content as ItemContent.Agent).text }
+                add(
+                    ConversationRow(
+                        anchor,
+                        MarkdownSource(
+                            anchor.id,
+                            parts.map { it.id to it.rev },
+                            text,
+                            (parts.last().content as ItemContent.Agent).streaming,
+                            ends =
+                                if (parts.size == 1) emptyList()
+                                else
+                                    parts
+                                        .runningFold(0) { end, part ->
+                                            end + (part.content as ItemContent.Agent).text.length
+                                        }
+                                        .drop(1),
+                        ),
+                    )
+                )
+            }
+            body.isStep -> {
+                val steps = following { it.isStep }
+                val anchor = steps.firstOrNull { stepsKey(it.id) in previousKeys } ?: item
+                add(
+                    ConversationRow(
+                        anchor,
+                        key = stepsKey(anchor.id),
+                        part = RowPart.STEPS,
+                        steps = steps,
+                        waiting = steps.map { it.id }.filterTo(HashSet()) { it in waiting },
+                    )
+                )
+            }
+            body is ItemContent.Subagent -> {
+                val beside =
+                    if (body.on != null) listOf(items[index++])
+                    else following { it is ItemContent.Subagent && it.on == null }
+                val anchor = beside.firstOrNull { subagentsKey(it.id) in previousKeys } ?: item
+                add(
+                    ConversationRow(
+                        anchor,
+                        key = subagentsKey(anchor.id),
+                        part = RowPart.SUBAGENTS,
+                        steps = beside,
+                    )
+                )
+            }
+            item.id in together -> {
+                index++
+                add(
+                    ConversationRow(
+                        item,
+                        part = RowPart.TOGETHER,
+                        steps = together.getValue(item.id),
+                    )
+                )
+            }
+            else -> {
+                index++
+                val markdown =
+                    (body as? ItemContent.Notice)?.let {
+                        MarkdownSource(item.id, listOf(item.id to item.rev), it.text, false)
+                    }
+                add(ConversationRow(item, markdown))
+            }
+        }
+    }
+}
+
+/** Whether a turn starts here: at a message, or at the notice of a turn the agent began itself. */
+internal val ItemContent.beginsTurn
+    get() = this is ItemContent.User || this is ItemContent.Notice && startsTurn
+
+/** Puts a line with the changed files after the last answer of each turn that changed some. */
+internal fun List<ConversationRow>.withChanges(): List<ConversationRow> = buildList {
+    val turn = mutableListOf<ConversationRow>()
+    fun close() {
+        val edits = turn.flatMap { it.steps }.filter { it.edit != null }
+        if (edits.isNotEmpty()) {
+            val edited = turn.indexOfLast { row -> row.steps.any { it.edit != null } }
+            val answer = turn.indexOfLast { it.item.content is ItemContent.Agent }
+            turn.add(
+                if (answer > edited) answer + 1 else turn.size,
+                ConversationRow(
+                    edits.first(),
+                    key = "changes-${edits.first().id}",
+                    part = RowPart.CHANGES,
+                    steps = edits,
+                ),
+            )
+        }
+        addAll(turn)
+        turn.clear()
+    }
+    for (row in this@withChanges) {
+        if (row.item.content.beginsTurn) close()
+        turn += row
+    }
+    close()
+}
+
+/** Puts a date between two days, and at the [start] unless the conversation began on [today]. */
+internal fun List<ConversationRow>.withDays(
+    start: Boolean,
+    zone: ZoneId,
+    today: LocalDate,
+): List<ConversationRow> = buildList {
+    var before = if (start) today else this@withDays.firstOrNull()?.item?.day(zone)
+    for (row in this@withDays) {
+        val day = row.item.day(zone)
+        if (day != before && row.part != RowPart.CHANGES) {
+            if (none { it.key == day.key() })
+                add(ConversationRow(row.item, key = day.key(), part = RowPart.DAY))
+            before = day
+        }
+        add(row)
+    }
+}
+
+/**
+ * The rows to show now. A [connected] page asks an open request in place of the message box. While
+ * the agent [works], its last line says what it does, and the turn has no end yet.
+ */
+internal fun List<ConversationRow>.shown(
+    connected: Boolean,
+    works: Boolean,
+): List<ConversationRow> {
+    val turn = if (works) indexOfLast { it.item.content.beginsTurn } else size
+    val rows = filterIndexed { index, row ->
+        val request = row.item.content as? ItemContent.Request
+        val asked = connected && row.part == RowPart.ITEM && request?.outcome == RequestOutcome.OPEN
+        !asked && (row.part != RowPart.CHANGES || index <= turn)
+    }
+    val last = rows.lastOrNull()
+    val runsOnly = last?.part == RowPart.STEPS && last.steps.all { it.content.runs }
+    return if (works && runsOnly) rows.dropLast(1) else rows
+}
+
+/** The words of [PullLink.linkedBy] for what the agent brought in, not the person or a stack. */
+private val agentLinks = setOf("tool", "created", "published", "branch")
+
+/**
+ * Puts one card with the [pulls] that the agent linked in a turn after what it did last before
+ * that. A pull request from before the first row has no card.
+ */
+internal fun List<ConversationRow>.withLinks(pulls: List<PullLink>): List<ConversationRow> {
+    val brought = pulls.filter { it.linkedBy in agentLinks }
+    if (brought.isEmpty() || isEmpty()) return this
+    val turns = indices.filter { index ->
+        index == 0 || this[index].part == RowPart.ITEM && this[index].item.content.beginsTurn
+    }
+    val cards =
+        brought
+            .groupBy { pull -> turns.lastOrNull { this[it].item.time <= pull.linkedAt } }
+            .mapNotNull { (turn, linked) ->
+                if (turn == null) return@mapNotNull null
+                val end = turns.firstOrNull { it > turn } ?: size
+                val time = linked.maxOf { it.linkedAt }
+                val place = (turn until end).last { this[it].began <= time || it == turn }
+                val card =
+                    ConversationRow(
+                        this[turn].item,
+                        key = "links-${this[turn].item.id}",
+                        part = RowPart.LINKS,
+                        pulls = linked.sortedWith(compareBy({ it.linkedAt }, { it.number })),
+                    )
+                place to card
+            }
+            .toMap()
+    return flatMapIndexed { index, row -> listOfNotNull(row, cards[index]) }
+}
+
+/** When the last thing in the row began. A line of changed files closes its turn. */
+private val ConversationRow.began
+    get() =
+        when (part) {
+            RowPart.CHANGES -> Long.MAX_VALUE
+            RowPart.STEPS,
+            RowPart.SUBAGENTS -> steps.last().time
+            else -> item.time
+        }

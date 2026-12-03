@@ -1,0 +1,438 @@
+import { Button as BaseButton } from "@base-ui/react/button";
+import { matchKey, maxMessageLength, skillsFeature, type GitTarget } from "@whaleshark/protocol";
+import { AtSign, BookBookmark, Paperclip, Plus, WandSparkles } from "lucide-react";
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+  type RefObject,
+} from "react";
+import {
+  hasFeature,
+  useConnection,
+  useSource,
+  useSourceState,
+  type AgentCapabilities,
+} from "../sessions";
+import { IconButton } from "../ui/IconButton";
+import { KeyHint } from "../ui/KeyHint";
+import { Revealed } from "../ui/Revealed";
+import { AttachmentChips } from "./AttachmentChips";
+import { KeyDialog, type PastedKey } from "./KeyDialog";
+import { addFiles } from "./attachments";
+import { ongoingSound, useUnheard } from "../dictation";
+import { activeRecording, hearsMicrophone } from "./dictate";
+import type { Draft } from "./drafts";
+import { ExcerptChips } from "./ExcerptChips";
+import { LiveWords, useLiveWords } from "./LiveWords";
+import { useSuggestions } from "./Suggestions";
+import { registerComposer } from "./focus";
+import { SavedPrompts } from "./SavedPrompts";
+import { Menu, MenuItem } from "../ui/Menu";
+import { useAppearance } from "../theme";
+
+export const composerColumn = "conversation-column mx-auto w-full shrink-0 px-[16px]";
+
+const typeLook = "py-1 text-prose";
+
+export function MessageField({
+  agent,
+  focusKey,
+  draft,
+  capabilities,
+  target,
+  value,
+  onChange,
+  onSend,
+  onAltArrowUp,
+  placeholder,
+  prediction,
+  action,
+  readOnly,
+  offline,
+  fieldRef,
+}: {
+  agent?: string;
+  focusKey: string;
+  draft: Draft;
+  capabilities: AgentCapabilities;
+  target: GitTarget | null;
+  value: string;
+  onChange: (next: string) => void;
+  /** Called for Enter, or for Alt+Enter with `queue`. Not called for a key held down. */
+  onSend: (queue: boolean) => void;
+  /** Called for Alt+Up. Returns whether it used the key. */
+  onAltArrowUp?: () => boolean;
+  placeholder: string;
+  /** A suggested message, shown while the field is empty, that Tab or Right arrow puts in it. */
+  prediction?: { text: string; accept: () => void; dismiss: () => void };
+  /** What the right end of the row below the text holds. */
+  action: ReactNode;
+  readOnly?: boolean;
+  /** Why nothing can go to the server now. Text can still be written. */
+  offline?: string;
+  fieldRef?: RefObject<HTMLTextAreaElement | null>;
+}) {
+  const own = useRef<HTMLTextAreaElement | null>(null);
+  const field = fieldRef ?? own;
+  const source = useSource();
+  const { chips, taking, failure, note, insertion, excerpts, dictation } = draft.read();
+  const preview = activeRecording(draft)?.preview;
+  const hears = hearsMicrophone(dictation);
+  const unheard = useUnheard(ongoingSound, hears);
+  const restore = useRef<typeof insertion>(undefined);
+  const chooser = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const lists = hasFeature(useConnection(), skillsFeature);
+  const skilled = !!agent && (lists || (!!target?.session && capabilities.commands));
+  const suggestions = useSuggestions(
+    field,
+    value,
+    onChange,
+    readOnly || offline ? null : target,
+    agent,
+    capabilities.commands,
+    skilled,
+  );
+  const predicted = prediction && value === "" && !readOnly ? prediction : undefined;
+  const canAttach = capabilities.images || capabilities.files;
+  const [prompts, setPrompts] = useState(false);
+  /** Whether the menu closes to go on writing in the box. */
+  const writes = useRef(false);
+  const write = (sign: "@" | "/") => {
+    writes.current = true;
+    suggestions.start(sign);
+  };
+  const sessions = useSourceState()?.sessions;
+  const project =
+    target?.project ?? sessions?.find((session) => session.id === target?.session)?.project;
+  const [pastedKey, setPastedKey] = useState<
+    (PastedKey & { text: string; start: number; end: number }) | null
+  >(null);
+  const caret = useRef<number | undefined>(undefined);
+  const insertPasted = (text: string) => {
+    if (!pastedKey) return;
+    const { start, end } = pastedKey;
+    setPastedKey(null);
+    caret.current = start + text.length;
+    onChange(value.slice(0, start) + text + value.slice(end));
+  };
+  const putIn = (text: string) => {
+    const element = field.current!;
+    const before = value.slice(0, element.selectionStart);
+    const after = value.slice(element.selectionEnd);
+    const start = before + (/\S$/u.test(before) ? "\n" : "") + text;
+    caret.current = start.length;
+    onChange(start + (/^\S/u.test(after) ? "\n" : "") + after);
+  };
+  const add = (files: FileList | null) => {
+    if (!files?.length || readOnly || taking !== null) return;
+    const error = offline
+      ? `${offline}. Attach files when it is.`
+      : addFiles(source, draft, files, capabilities);
+    draft.update({ failure: error || null });
+    field.current?.focus();
+  };
+  const ref = useCallback(
+    (element: HTMLTextAreaElement | null) => {
+      field.current = element;
+      registerComposer(focusKey, element);
+    },
+    [field, focusKey],
+  );
+
+  const appearance = useAppearance();
+  useLayoutEffect(() => {
+    const element = field.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${element.scrollHeight}px`;
+  }, [field, appearance]);
+
+  useLayoutEffect(() => {
+    const element = field.current;
+    if (!element) return;
+    element.style.height = "auto";
+    element.style.height = `${element.scrollHeight}px`;
+    const undone = restore.current;
+    if (undone) {
+      restore.current = undefined;
+      element.setSelectionRange(undone.start, undone.end);
+      element.scrollTop = undone.scroll;
+    } else if (insertion) {
+      element.setSelectionRange(insertion.caret, insertion.caret);
+      element.scrollTop = insertion.scroll;
+    }
+  }, [field, value, preview, insertion]);
+
+  const words = useLiveWords(field, { text: value, insertion, dictation });
+
+  useLayoutEffect(() => {
+    const at = caret.current;
+    if (at === undefined) return;
+    caret.current = undefined;
+    field.current?.setSelectionRange(at, at);
+  }, [field, value]);
+
+  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    // While an input method composes text, its keys belong to it.
+    if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (
+      insertion &&
+      !readOnly &&
+      (event.ctrlKey || event.metaKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === "z"
+    ) {
+      event.preventDefault();
+      restore.current = insertion;
+      draft.update({ text: insertion.original, spans: insertion.originalSpans, failure: null });
+      return;
+    }
+    if (
+      predicted &&
+      !suggestions.open &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey
+    ) {
+      if (event.key === "Tab" || event.key === "ArrowRight") {
+        event.preventDefault();
+        predicted.accept();
+        return;
+      }
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        predicted.dismiss();
+        return;
+      }
+    }
+    if (suggestions.keyDown(event)) return;
+    if (
+      event.key === "ArrowUp" &&
+      event.altKey &&
+      !event.shiftKey &&
+      !event.ctrlKey &&
+      !event.metaKey
+    ) {
+      if (!event.repeat && onAltArrowUp?.()) event.preventDefault();
+      return;
+    }
+    if (event.key !== "Enter" || event.shiftKey) return;
+    event.preventDefault();
+    if (!event.repeat) onSend(event.altKey);
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5">
+      <div
+        className={`focus-within:composer-surface @container flex flex-col gap-1 rounded-sheet border bg-fill p-1.5 ${dragging || hears ? "border-accent" : "border-line-strong focus-within:border-accent"}`}
+        onDragOver={(event) => {
+          if (!event.dataTransfer.types.includes("Files")) return;
+          event.preventDefault();
+          setDragging(canAttach && !readOnly);
+        }}
+        onDragLeave={(event) => {
+          if (!(
+            event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)
+          ))
+            setDragging(false);
+        }}
+        onDrop={(event) => {
+          setDragging(false);
+          if (!event.dataTransfer.files.length) return;
+          event.preventDefault();
+          add(event.dataTransfer.files);
+        }}
+      >
+        {suggestions.list}
+        {dragging && <span className="px-2 text-small text-accent">Drop to attach</span>}
+        <ExcerptChips
+          excerpts={excerpts}
+          disabled={readOnly}
+          remove={(excerpt) => {
+            draft.update({
+              excerpts: excerpts.filter((other) => other !== excerpt),
+              failure: null,
+            });
+            field.current?.focus();
+          }}
+        />
+        <AttachmentChips
+          chips={chips}
+          disabled={readOnly}
+          remove={(chip) => {
+            draft.remove(chip);
+            draft.update({ failure: null });
+            field.current?.focus();
+          }}
+        />
+        <div className="relative flex min-w-0 px-2 pt-1">
+          <textarea
+            ref={ref}
+            aria-label="Message"
+            placeholder={predicted ? "" : placeholder}
+            aria-description={
+              predicted ? `Suggested: ${predicted.text}. Tab puts it here.` : undefined
+            }
+            rows={1}
+            value={words.value}
+            onScroll={words.onScroll}
+            readOnly={readOnly}
+            maxLength={maxMessageLength * 2}
+            {...suggestions.props}
+            onPaste={(event) => {
+              if (event.clipboardData.files.length) {
+                event.preventDefault();
+                add(event.clipboardData.files);
+                return;
+              }
+              const text = event.clipboardData.getData("text/plain");
+              const match = matchKey(text);
+              if (!match || project === undefined || readOnly) return;
+              event.preventDefault();
+              const element = event.currentTarget;
+              setPastedKey({
+                match,
+                project,
+                text,
+                start: element.selectionStart,
+                end: element.selectionEnd,
+              });
+            }}
+            onKeyDown={onKeyDown}
+            className={`max-h-[calc(12*var(--text-prose)*var(--text-prose--line-height)+var(--spacing)*2)] min-w-0 flex-1 resize-none overflow-y-auto bg-transparent outline-none placeholder:text-subtle ${typeLook} ${words.live ? "text-transparent" : "text-primary"}`}
+          />
+          {words.live && (
+            <LiveWords
+              live={words.live}
+              mirror={words.mirror}
+              className={`mx-2 mt-1 ${typeLook}`}
+            />
+          )}
+          {predicted && (
+            <div
+              data-testid="prediction"
+              className="pointer-events-none absolute inset-x-2 top-1 flex items-center gap-2 py-1 text-prose text-subtle"
+            >
+              <span className="min-w-0 truncate">
+                <Revealed text={predicted.text} />
+              </span>
+              <BaseButton
+                aria-label="Use the suggestion"
+                className="pointer-events-auto flex shrink-0 cursor-pointer items-center"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  predicted.accept();
+                  field.current?.focus();
+                }}
+              >
+                <KeyHint>Tab</KeyHint>
+              </BaseButton>
+            </div>
+          )}
+        </div>
+        {unheard && (
+          <p aria-hidden className="px-2 text-small text-muted @xl:hidden">
+            {unheard}
+          </p>
+        )}
+        <div className="flex min-w-0 items-center gap-1">
+          {canAttach && (
+            <input
+              hidden
+              ref={chooser}
+              aria-label="Choose files or images"
+              type="file"
+              multiple
+              disabled={readOnly}
+              onChange={(event) => {
+                add(event.currentTarget.files);
+                event.currentTarget.value = "";
+              }}
+            />
+          )}
+          <Menu
+            trigger={<IconButton label="Add to the message" icon={<Plus />} disabled={readOnly} />}
+            finalFocus={() => (writes.current ? field.current! : true)}
+            onOpenChange={(open) => {
+              if (open) writes.current = false;
+            }}
+          >
+            {canAttach && (
+              <MenuItem
+                icon={<Paperclip />}
+                disabled={taking !== null || !!offline}
+                onClick={() => chooser.current?.click()}
+              >
+                Attach files or images
+              </MenuItem>
+            )}
+            {target && (
+              <MenuItem icon={<AtSign />} disabled={!!offline} onClick={() => write("@")}>
+                A file from the folder
+              </MenuItem>
+            )}
+            {target && skilled && (
+              <MenuItem icon={<WandSparkles />} disabled={!!offline} onClick={() => write("/")}>
+                Skills
+              </MenuItem>
+            )}
+            <MenuItem icon={<BookBookmark />} onClick={() => setPrompts(true)}>
+              Saved prompts
+            </MenuItem>
+          </Menu>
+          <SavedPrompts
+            open={prompts}
+            onOpenChange={setPrompts}
+            text={value}
+            onPick={putIn}
+            box={field}
+          />
+          <KeyDialog
+            pasted={pastedKey}
+            pasteAsIs={() => insertPasted(pastedKey?.text ?? "")}
+            stored={(name) => insertPasted("$" + name)}
+            cancel={() => setPastedKey(null)}
+          />
+          {unheard && (
+            <span
+              aria-hidden
+              className="hidden min-w-64 flex-1 truncate px-1 text-small text-muted @xl:block"
+            >
+              {unheard}
+            </span>
+          )}
+          <div className="ml-auto flex min-w-0 items-center gap-1">{action}</div>
+        </div>
+      </div>
+      <div aria-live="polite" className="sr-only">
+        {unheard}
+      </div>
+      <div aria-live="polite" aria-relevant="additions" className="sr-only">
+        {chips.map(
+          (chip) =>
+            chip.state !== "uploading" &&
+            chip.announcement !== undefined && (
+              <span key={chip.announcement}>
+                <Revealed text={chip.state === "ready" ? "Attachment ready" : chip.message} />
+              </span>
+            ),
+        )}
+      </div>
+      <div aria-live="polite" className="empty:hidden">
+        {failure ? (
+          <p className="px-3 text-small text-error wrap-anywhere">
+            <Revealed text={failure} />
+          </p>
+        ) : null}
+        {note && <p className="px-3 text-small text-muted">{note}</p>}
+      </div>
+    </div>
+  );
+}

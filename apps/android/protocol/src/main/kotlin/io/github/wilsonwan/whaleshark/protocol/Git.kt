@@ -1,0 +1,304 @@
+package io.github.wilsonwan.whaleshark.protocol
+
+import io.github.wilsonwan.whaleshark.protocol.ProtocolLimits as Limits
+import kotlinx.serialization.json.add
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+
+enum class GitEntryKind {
+    CHANGED,
+    UNTRACKED,
+    CONFLICTED,
+}
+
+/**
+ * One file of a status. [staged] and [unstaged] name the change on each side, [oldPath] is where a
+ * staged rename or copy came from, and [conflict] says how a conflicted file conflicts. A file that
+ * is [leftOut] likely holds a secret, and only staging its own path stages it.
+ */
+data class GitEntry(
+    val kind: GitEntryKind,
+    val path: String,
+    val submodule: Boolean,
+    val staged: String? = null,
+    val unstaged: String? = null,
+    val oldPath: String? = null,
+    val conflict: String? = null,
+    val leftOut: Boolean = false,
+)
+
+/** [ahead] and [behind] are null when the upstream is [gone]. */
+data class GitUpstream(val name: String, val gone: Boolean, val ahead: Long?, val behind: Long?)
+
+data class GitCounts(
+    val conflicted: Long,
+    val staged: Long,
+    val unstaged: Long,
+    val untracked: Long,
+)
+
+/**
+ * [entries] hold conflicted files first, then those with something staged, then other changed ones,
+ * then untracked ones. [counts] count every file, listed or not, and are lower bounds when the
+ * status is not [complete].
+ */
+data class GitRepository(
+    val root: String,
+    val branch: String?,
+    val head: String?,
+    val upstream: GitUpstream?,
+    val operation: String?,
+    val entries: List<GitEntry>,
+    val counts: GitCounts,
+    val complete: Boolean,
+    val truncated: Boolean,
+    val unlisted: Long,
+)
+
+/** The [repository] is null when the [folder] is not inside a Git working tree. */
+data class GitStatus(val folder: String, val repository: GitRepository?)
+
+/** The [status] is null when it could not be read after the change, which was made all the same. */
+data class GitWritten(val status: GitStatus?, val commit: String? = null)
+
+/** One line, empty when there is nothing to describe. It is [generated] when a model wrote it. */
+data class WrittenMessage(val message: String, val generated: Boolean)
+
+/** The [paths] that differ from the [base], committed or not. With [more] some are left out. */
+data class GitBranchChanges(val base: String?, val paths: List<String>, val more: Boolean)
+
+enum class GitSide(val wire: String) {
+    STAGED("staged"),
+    UNSTAGED("unstaged"),
+}
+
+private val stagedChanges =
+    arrayOf("added", "modified", "deleted", "renamed", "copied", "type-changed")
+private val unstagedChanges = arrayOf("modified", "deleted", "type-changed")
+private val conflicts =
+    arrayOf(
+        "both-modified",
+        "both-added",
+        "both-deleted",
+        "added-by-us",
+        "added-by-them",
+        "deleted-by-us",
+        "deleted-by-them",
+    )
+
+private fun Fields.gitPath(key: String) =
+    string(key).also { if (!validFilePath(it)) invalid(at(key), "invalid path") }
+
+private fun Fields.realPath(key: String) =
+    text(key, Limits.MAX_PATH_LENGTH).also {
+        if (!it.startsWith('/')) invalid(at(key), "expected an absolute path")
+    }
+
+private fun readEntry(f: Fields): GitEntry {
+    val kind = f.enum<GitEntryKind>("kind")
+    val path = f.gitPath("path")
+    val submodule = f.boolean("submodule")
+    return when (kind) {
+        GitEntryKind.CHANGED -> {
+            val staged = f.orNull("staged") { _, _ -> f.word("staged", *stagedChanges) }
+            val unstaged = f.orNull("unstaged") { _, _ -> f.word("unstaged", *unstagedChanges) }
+            f.presentIf("oldPath", staged == "renamed" || staged == "copied")
+            GitEntry(
+                kind,
+                path,
+                submodule,
+                staged,
+                unstaged,
+                f.optional("oldPath") { _, _ -> f.gitPath("oldPath") },
+            )
+        }
+        GitEntryKind.UNTRACKED ->
+            GitEntry(
+                kind,
+                path,
+                submodule,
+                leftOut = f.optional("leftOut", ::readBoolean) == true,
+            )
+        GitEntryKind.CONFLICTED ->
+            GitEntry(kind, path, submodule, conflict = f.word("conflict", *conflicts))
+    }
+}
+
+private fun readRepository(f: Fields): GitRepository {
+    val counts = f.fields("counts")
+    return GitRepository(
+        f.realPath("root"),
+        f.orNull("branch") { _, _ -> f.bounded("branch", Limits.MAX_PATH_LENGTH) },
+        f.orNull("head") { _, _ -> f.match("head", commitId) },
+        f.orNull("upstream") { _, _ ->
+            val u = f.fields("upstream")
+            val gone = u.boolean("gone")
+            val ahead = u.orNull("ahead") { _, _ -> u.count("ahead") }
+            val behind = u.orNull("behind") { _, _ -> u.count("behind") }
+            if (gone != (ahead == null) || gone != (behind == null))
+                invalid(u.path, "expected ahead and behind exactly when the upstream is there")
+            GitUpstream(u.bounded("name", Limits.MAX_PATH_LENGTH), gone, ahead, behind)
+        },
+        f.orNull("operation") { _, _ ->
+            f.word("operation", "merge", "rebase", "cherry-pick", "revert", "bisect")
+        },
+        f.list("entries", max = MAX_STATUS_ENTRIES, read = ::readEntry),
+        GitCounts(
+            counts.count("conflicted"),
+            counts.count("staged"),
+            counts.count("unstaged"),
+            counts.count("untracked"),
+        ),
+        f.boolean("complete"),
+        f.boolean("truncated"),
+        f.count("unlisted"),
+    )
+}
+
+private val commitId = Regex("[0-9a-f]{40}|[0-9a-f]{64}")
+
+/** The most entries a status lists. */
+private const val MAX_STATUS_ENTRIES = 1000
+
+internal fun readGitStatus(f: Fields) =
+    GitStatus(
+        f.realPath("folder"),
+        f.orNull("repository") { _, _ -> readRepository(f.fields("repository")) },
+    )
+
+internal fun readGitDiff(f: Fields) =
+    readDiffResult(
+        f,
+        ::validFilePath,
+        { hidden, counted ->
+            when (hidden) {
+                null -> counted
+                "binary" -> !counted
+                else -> true
+            }
+        },
+        "binary",
+        "too-large",
+        "not-utf8",
+    )
+
+fun gitStatus(target: FileTarget) =
+    SessionCall(SessionMethods.gitStatus, buildJsonObject { fileTarget(target) })
+
+fun gitDiff(target: FileTarget, path: String, side: GitSide, oldPath: String? = null) =
+    SessionCall(
+        SessionMethods.gitDiff,
+        buildJsonObject {
+            require(validFilePath(path) && oldPath?.let(::validFilePath) != false)
+            require(oldPath == null || side == GitSide.STAGED)
+            fileTarget(target)
+            put("path", path)
+            if (oldPath != null) put("oldPath", oldPath)
+            put("side", side.wire)
+        },
+    )
+
+private fun Fields.statusAfter() = orNull("status") { _, _ -> readGitStatus(fields("status")) }
+
+object GitWrites {
+    private fun written(f: Fields) = GitWritten(f.statusAfter())
+
+    val stage = SessionMethod("git.stage", ::written)
+    val unstage = SessionMethod("git.unstage", ::written)
+    val commit =
+        SessionMethod("git.commit") { GitWritten(it.statusAfter(), it.match("commit", commitId)) }
+    val fetch = SessionMethod("git.fetch", ::written)
+    val pull = SessionMethod("git.pull", ::written)
+    val push = SessionMethod("git.push", ::written)
+    val startBranch =
+        SessionMethod("git.startBranch") {
+            it.bounded("branch", Limits.MAX_PATH_LENGTH)
+            GitWritten(it.statusAfter())
+        }
+    val writeMessage =
+        SessionMethod("git.writeMessage") {
+            WrittenMessage(it.bounded("message", MAX_WRITTEN_MESSAGE), it.boolean("generated"))
+        }
+}
+
+/** The most paths that one call stages or unstages. */
+const val MAX_STAGED_PATHS = 1000
+
+private const val MAX_WRITTEN_MESSAGE = 200
+
+const val MAX_COMMIT_MESSAGE = 20_000
+
+/** Without [paths] it takes every change of the repository. */
+private fun staging(method: SessionMethod<GitWritten>, target: FileTarget, paths: List<String>?) =
+    SessionCall(
+        method,
+        buildJsonObject {
+            fileTarget(target)
+            if (paths == null) put("all", true)
+            else {
+                require(paths.size in 1..MAX_STAGED_PATHS && paths.all(::validFilePath))
+                putJsonArray("paths") { for (path in paths.distinct()) add(path) }
+            }
+        },
+    )
+
+fun gitStage(target: FileTarget, paths: List<String>? = null) =
+    staging(GitWrites.stage, target, paths)
+
+fun gitUnstage(target: FileTarget, paths: List<String>? = null) =
+    staging(GitWrites.unstage, target, paths)
+
+fun validCommitMessage(text: String) =
+    text.trim().let { it.codePointCount(0, it.length) in 1..MAX_COMMIT_MESSAGE }
+
+/** Commits what is staged. */
+fun gitCommit(target: FileTarget, message: String) =
+    SessionCall(
+        GitWrites.commit,
+        buildJsonObject {
+            require(validCommitMessage(message))
+            fileTarget(target)
+            put("message", message)
+        },
+    )
+
+private fun remote(method: SessionMethod<GitWritten>, target: FileTarget) =
+    SessionCall(method, buildJsonObject { fileTarget(target) })
+
+fun gitFetch(target: FileTarget) = remote(GitWrites.fetch, target)
+
+fun gitPull(target: FileTarget) = remote(GitWrites.pull, target)
+
+fun gitPush(target: FileTarget) = remote(GitWrites.push, target)
+
+/** Moves to a new branch with every change. The server makes its name from the [hint]. */
+fun gitStartBranch(target: FileTarget, hint: String) =
+    SessionCall(
+        GitWrites.startBranch,
+        buildJsonObject {
+            require(validCommitMessage(hint))
+            fileTarget(target)
+            put("hint", hint.trim())
+        },
+    )
+
+/** Asks for the text of a commit of these [paths], or of every change without them. */
+fun gitWriteMessage(session: String, paths: List<String>? = null) =
+    SessionCall(
+        GitWrites.writeMessage,
+        buildJsonObject {
+            put("session", entityId(session))
+            put("staged", false)
+            if (paths != null) {
+                require(paths.size in 1..MAX_STAGED_PATHS && paths.all(::validFilePath))
+                putJsonArray("paths") { for (path in paths.distinct()) add(path) }
+            }
+        },
+    )
+
+fun gitBranchChanges(session: String) =
+    SessionCall(
+        SessionMethods.gitBaseFiles,
+        buildJsonObject { fileTarget(FileTarget.Session(session)) },
+    )

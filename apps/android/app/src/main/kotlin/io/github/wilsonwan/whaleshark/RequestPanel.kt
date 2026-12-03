@@ -1,0 +1,842 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.draggable
+import androidx.compose.foundation.gestures.rememberDraggableState
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.selection.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.MotionDurationScale
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.SessionResult
+import io.github.wilsonwan.whaleshark.theme.ColorTokens
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import io.github.wilsonwan.whaleshark.theme.LocalLookColors
+import io.github.wilsonwan.whaleshark.theme.LocalWhalesharkColors
+
+private val roomForForm = 204.dp
+private val roomForApproval = 160.dp
+internal val tallestSubject = 220.dp
+internal val requestEdge = 1.5.dp
+
+internal val requestEdgeColor
+    @Composable
+    get() =
+        LocalWhalesharkColors.current.let {
+            lerp(it[ColorTokens.statusApprBorder], it[ColorTokens.statusApprBadgeFg], 0.25f)
+        }
+
+internal fun requestHeading(kind: String?) =
+    when (kind) {
+        "secret" -> "Secret requested" to LineIcons.keyRound
+        "approval" -> "Approval needed" to LineIcons.shieldQuestion
+        "question" -> "Question from the agent" to LineIcons.circleHelp
+        "trust" -> "Trust needed" to LineIcons.folder
+        else -> "The agent needs you" to LineIcons.circleAlert
+    }
+
+/** What the title of an open request says. */
+internal fun RequestDetails.title(agent: String) =
+    when (this) {
+        is RequestDetails.Approval -> asks ?: title
+        is RequestDetails.Secret -> "$agent needs a secret"
+        is RequestDetails.Trust -> "Trust this folder?"
+        is RequestDetails.Questions ->
+            if (questions.size == 1) "$agent has a question"
+            else "$agent has ${questions.size} questions"
+    }
+
+/** A request that waits, and its place among [open] ones in the session. */
+internal class Ask(
+    val request: PendingRequest?,
+    val connection: Connected?,
+    val agent: String,
+    val open: Int = 1,
+    /** The requests about files that are asked as one with [request], itself among them. */
+    val files: List<WaitingFile> = emptyList(),
+) {
+    val live = connection?.takeIf { request?.closed == false }
+    val read = if (live == null) null else request?.details(live)
+    val details = (read as? SessionResult.Success)?.value
+    val heading = requestHeading(request?.summary?.kind)
+    private val joined = files.firstOrNull()?.details
+    val icon =
+        if (joined?.filesKind == FilesKind.READS) LineIcons.file
+        else (joined ?: details)?.let(::requestIcon) ?: heading.second
+    val title = if (files.isNotEmpty()) files.title() else details?.title(agent) ?: heading.first
+    val known = details != null || files.isNotEmpty()
+}
+
+@Composable
+internal fun RequestPanel(
+    ask: Ask,
+    room: Dp,
+    files: TogetherAnswers? = null,
+    collapse: () -> Unit,
+) {
+    val request = ask.request
+    val live = ask.live
+    val details = ask.details
+    val announce = remember(request) { request?.announced != true }
+    SideEffect { request?.announced = true }
+    val dispatch = remember(request) { SecretDispatch() }
+    DisposableEffect(dispatch) { onDispose { dispatch.dispose() } }
+    val density = LocalDensity.current
+    var answerHeight by remember(request, density) { mutableStateOf(touchTarget) }
+    val approval = details is RequestDetails.Approval || ask.files.isNotEmpty()
+    val roomForBody = if (approval) roomForApproval else roomForForm
+    val fits = ask.known && room >= roomForBody + answerHeight
+    val place = remember(request) { FixedPlace() }
+    val fixed = place.of(fits, writing = request?.instead?.input?.focused == true)
+
+    val ids = ask.files.map { it.id }
+    val guard = rememberAnswerGuard(request to ids)
+    val joined = remember(request) { JoinedRows() }
+    LaunchedEffect(joined, ids) {
+        if (request != null) joined.see(ids.ifEmpty { listOf(request.summary.id) })
+    }
+    SideEffect { files?.show(ask.files) }
+
+    @Composable
+    fun Buttons() {
+        if (request == null || live == null || !ask.known) return
+        Box(
+            Modifier.fillMaxWidth().onSizeChanged {
+                answerHeight = with(density) { it.height.toDp() }
+            }
+        ) {
+            if (files != null && ask.files.isNotEmpty())
+                FilesAnswer(ask.files, request, files, live, guard)
+            else if (details is RequestDetails.Approval) ApprovalAnswer(details, request, live)
+            else if (details != null)
+                Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+                    RequestButtons(details, request, live, dispatch)
+                }
+        }
+    }
+    val colors = LocalWhalesharkColors.current
+    val amber = colors[ColorTokens.statusApprBadgeFg]
+    val highlight = remember(request) { Animatable(0f) }
+    LaunchedEffect(highlight) {
+        if (announce && live != null && coroutineContext[MotionDurationScale]?.scaleFactor != 0f) {
+            highlight.snapTo(1f)
+            highlight.animateTo(0f, tween(900))
+        }
+    }
+    Surface(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 12.dp, vertical = 8.dp)
+            .heightIn(max = room)
+            .testTag("request")
+            .semantics {
+                contentDescription = "Request from the agent"
+                isTraversalGroup = true
+            }
+            .guarded(guard),
+        boxShape,
+        LocalLookColors.current.box,
+        border =
+            BorderStroke(
+                requestEdge + 1.5.dp * highlight.value,
+                lerp(requestEdgeColor, amber, highlight.value),
+            ),
+    ) {
+        OnBox {
+            Column {
+                RequestTop(ask, amber, announce, collapse)
+                val scroll = rememberScrollState()
+                Column(
+                    Modifier.weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .testTag("request-body")
+                        .requestScrollBar(scroll, amber)
+                        .verticalScroll(scroll)
+                ) {
+                    RequestBody(ask, request, guard, files, joined)
+                    if (!fixed) Buttons()
+                    if (request?.sheet == null)
+                        request?.failure?.let {
+                            Box(Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp)) {
+                                MessageLine(it)
+                            }
+                        }
+                }
+                if (request?.busy == true && ask.known)
+                    LinearProgressIndicator(Modifier.fillMaxWidth())
+                if (fixed) {
+                    if (scroll.canScrollForward) HorizontalDivider()
+                    Buttons()
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequestBody(
+    ask: Ask,
+    request: PendingRequest?,
+    guard: AnswerGuard,
+    files: TogetherAnswers?,
+    joined: JoinedRows,
+) {
+    val live = ask.live
+    val read = ask.read
+    val details = ask.details
+    Column(
+        Modifier.padding(start = 18.dp, end = 18.dp, bottom = 12.dp),
+        Arrangement.spacedBy(12.dp),
+    ) {
+        if (request == null) Text(NEWER_REQUEST)
+        else if (files != null && ask.files.isNotEmpty()) FilesAsked(ask.files, files, joined)
+        else if (live != null) {
+            if (read == null && request.failure == null) Text("Loading the request…")
+            if (read is SessionResult.Failure) {
+                MessageLine(read.message)
+                if (read.message != NEWER_REQUEST)
+                    Action("Try again", "retry-request") { request.retry(live) }
+            }
+            if (details != null) RequestBody(details, request)
+        }
+        if (guard.covered) MessageLine(COVERED)
+    }
+}
+
+private val dragDistance = 32.dp
+
+/** Dragging down calls [away] and dragging up calls [closer], as soon as it is far enough. */
+@Composable
+private fun Modifier.dragged(away: () -> Unit = {}, closer: () -> Unit = {}): Modifier {
+    val far = with(LocalDensity.current) { dragDistance.toPx() }
+    var moved by remember { mutableFloatStateOf(0f) }
+    return draggable(
+        rememberDraggableState { change ->
+            val before = moved
+            moved += change
+            if (before < far && moved >= far) away()
+            if (before > -far && moved <= -far) closer()
+        },
+        Orientation.Vertical,
+        onDragStarted = { moved = 0f },
+    )
+}
+
+@Composable
+private fun RequestTop(ask: Ask, color: Color, announce: Boolean, collapse: () -> Unit) {
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    Column(
+        Modifier.fillMaxWidth()
+            .dragged(away = collapse)
+            .clickable(onClickLabel = "Collapse", role = Role.Button, onClick = collapse)
+            .testTag("request-top")
+    ) {
+        Box(
+            Modifier.align(Alignment.CenterHorizontally)
+                .padding(top = 8.dp)
+                .size(32.dp, 4.dp)
+                .background(MaterialTheme.colorScheme.outlineVariant, CircleShape)
+        )
+        Row(
+            Modifier.heightIn(min = touchTarget).padding(horizontal = 18.dp, vertical = 8.dp),
+            Arrangement.spacedBy(12.dp),
+            Alignment.CenterVertically,
+        ) {
+            Icon(ask.icon, contentDescription = null, Modifier.size(20.dp), tint = color)
+            Text(
+                remember(ask.title) { revealHidden(ask.title) },
+                Modifier.weight(1f).semantics {
+                    heading()
+                    if (announce) liveRegion = LiveRegionMode.Polite
+                },
+                inlineContent = marks,
+                style = requestTitle,
+            )
+            if (ask.open > 1)
+                Text(
+                    "1 of ${ask.open}",
+                    Modifier.testTag("request-count"),
+                    color = muted,
+                    style = quietText,
+                )
+            Icon(
+                LineIcons.chevronDown,
+                contentDescription = null,
+                Modifier.size(20.dp),
+                tint = muted,
+            )
+        }
+    }
+}
+
+private val requestTitle
+    @Composable get() = MaterialTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium)
+
+/** The line above the message box that a collapsed request leaves. */
+@Composable
+internal fun RequestLine(ask: Ask, show: () -> Unit) {
+    val (words, detail) = ask.short()
+    val name = remember(words, detail) { revealHidden("$words $detail".trim()).text }
+    Row(
+        Modifier.fillMaxWidth()
+            .dragged(closer = show)
+            .clickable(onClickLabel = "Show", role = Role.Button, onClick = show)
+            .testTag("request-line")
+            .semantics(mergeDescendants = true) { contentDescription = name }
+            .heightIn(min = touchTarget)
+            .padding(start = 18.dp, top = 4.dp, end = 18.dp),
+        Arrangement.spacedBy(10.dp),
+        Alignment.CenterVertically,
+    ) {
+        Icon(
+            ask.icon,
+            contentDescription = null,
+            Modifier.size(20.dp),
+            tint = LocalWhalesharkColors.current[ColorTokens.statusApprBadgeFg],
+        )
+        val limit = lineLimit
+        if (limit > 1)
+            Column(Modifier.weight(1f)) {
+                LineWords(words, Modifier, limit)
+                if (detail.isNotEmpty()) LineDetail(detail, ask.quotes, Modifier, limit)
+            }
+        else {
+            LineWords(words, Modifier.weight(1f, fill = detail.isEmpty()), limit)
+            if (detail.isNotEmpty()) LineDetail(detail, ask.quotes, Modifier.weight(1.4f), limit)
+        }
+        if (ask.open > 1)
+            Text(
+                "1 of ${ask.open}",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = quietText,
+            )
+        Text(
+            "Show",
+            color = MaterialTheme.colorScheme.primary,
+            style = quietText.copy(fontWeight = FontWeight.Medium),
+        )
+    }
+}
+
+@Composable
+private fun LineWords(words: String, modifier: Modifier, limit: Int) =
+    Text(
+        remember(words) { revealHidden(words) },
+        modifier,
+        inlineContent = marks,
+        maxLines = limit,
+        overflow = TextOverflow.Ellipsis,
+        style = quietText.copy(fontWeight = FontWeight.Medium),
+    )
+
+@Composable
+private fun LineDetail(detail: String, quotes: Boolean, modifier: Modifier, limit: Int) =
+    Text(
+        remember(detail) { revealHidden(detail) },
+        modifier,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        inlineContent = marks,
+        maxLines = limit,
+        overflow = TextOverflow.Ellipsis,
+        style = if (quotes) codeStyle(quietText) else quietText,
+    )
+
+private val Ask.quotes
+    get() = (details as? RequestDetails.Approval)?.subject is ApprovalSubject.Command
+
+private fun Ask.short(): Pair<String, String> =
+    if (files.isNotEmpty()) title to files.joinToString { it.details.filesNamed().name }
+    else
+        when (val asked = details) {
+            null -> heading.first to ""
+            is RequestDetails.Approval ->
+                asked.sentence?.let { it to "" }
+                    ?: when (asked.subject) {
+                        is ApprovalSubject.Command -> PLAIN_COMMAND_WORDS
+                        is Tool.Edit -> "Wants to edit"
+                        is ApprovalSubject.ToolCall -> "Wants to use"
+                    } to asked.brief()
+            is RequestDetails.Secret -> "Needs a secret" to asked.brief()
+            is RequestDetails.Trust -> "Trust this folder?" to asked.brief()
+            is RequestDetails.Questions -> {
+                val count = asked.questions.size
+                val answered = request?.responses.orEmpty().count { it.given }
+                (if (count == 1) "A question" else "$count questions") to
+                    (if (answered == 0) asked.brief() else "$answered of $count answered")
+            }
+        }
+
+private val Response.given
+    get() = selected.isNotEmpty() || written.text.isNotBlank()
+
+private fun Modifier.requestScrollBar(scroll: ScrollState, color: Color) = drawBehind {
+    val range = scroll.maxValue
+    val inset = 12.dp.toPx()
+    val track = size.height - 2 * inset
+    if (range <= 0 || range == Int.MAX_VALUE || track <= 0) return@drawBehind
+
+    val edge = 7.dp.toPx()
+    val x = if (layoutDirection == LayoutDirection.Ltr) size.width - edge else edge
+    val length =
+        (track * size.height / (size.height + range)).coerceAtLeast(minOf(20.dp.toPx(), track / 2))
+    val start = inset + (track - length) * scroll.value / range
+    val width = 3.dp.toPx()
+    drawLine(
+        color,
+        Offset(x, inset),
+        Offset(x, inset + track),
+        width,
+        StrokeCap.Round,
+        alpha = 0.16f,
+    )
+    drawLine(
+        color,
+        Offset(x, start),
+        Offset(x, start + length),
+        width,
+        StrokeCap.Round,
+        alpha = 0.72f,
+    )
+}
+
+/** What an approval is about, in full. Edits, which can be long, scroll in a box of their own. */
+@Composable
+private fun Subject(subject: ApprovalSubject) {
+    val box =
+        if (subject is Tool.Edit)
+            Modifier.heightIn(max = tallestSubject).verticalScroll(rememberScrollState())
+        else Modifier
+    Column(
+        Modifier.fillMaxWidth().testTag("request-subject").then(box),
+        Arrangement.spacedBy(6.dp),
+    ) {
+        RequestSubject(subject)
+    }
+}
+
+@Composable
+internal fun Explained(text: String) =
+    Text(
+        remember(text) { revealHidden(text) },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        inlineContent = marks,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+
+@Composable
+private fun RequestBody(details: RequestDetails, request: PendingRequest) {
+    when (details) {
+        is RequestDetails.Secret -> {
+            ProvideTextStyle(requestTitle) { Revealed(details.label) }
+            details.reason?.let { Explained(it) }
+            Explained("The agent gets the value. This app does not keep it.")
+        }
+        is RequestDetails.Approval if details.installsTools -> ToolsAsked(details, request)
+        is RequestDetails.Approval -> {
+            details.agentWords()?.let { Explained(it) }
+            Subject(details.subject)
+            (details.subject as? ApprovalSubject.ToolCall)?.let {
+                RunsOnHub(it.name, request.connection)
+            }
+            details.more?.let {
+                ProvideTextStyle(MaterialTheme.typography.bodyMedium) { Revealed(it) }
+            }
+            details.reason?.let { Explained(it) }
+        }
+        is RequestDetails.Trust -> {
+            Wrapped(details.folder)
+            details.why?.let { Explained(it) }
+        }
+        is RequestDetails.Questions ->
+            details.questions.forEachIndexed { index, question ->
+                QuestionGroup(question, index, request.responses[index], !request.busy) {
+                    request.update(index, it)
+                }
+            }
+    }
+}
+
+@Composable
+internal fun ButtonPair(content: @Composable () -> Unit) {
+    Layout(content, Modifier.fillMaxWidth()) { buttons, bounds ->
+        val gap = 8.dp.roundToPx()
+        val half = (bounds.maxWidth - gap) / 2
+        val row =
+            half >= touchTarget.roundToPx() &&
+                buttons.all {
+                    it.maxIntrinsicWidth(Constraints.Infinity) <= half
+                }
+        val width = if (row) half else bounds.maxWidth
+        val height = if (row) buttons.maxOf { it.maxIntrinsicHeight(width) } else 0
+        val size = Constraints(minWidth = width, maxWidth = width, minHeight = height)
+        val first = buttons[0].measure(size)
+        val second = buttons[1].measure(size)
+        layout(
+            bounds.maxWidth,
+            if (row) maxOf(first.height, second.height) else first.height + second.height,
+        ) {
+            first.placeRelative(0, 0)
+            if (row) second.placeRelative(bounds.maxWidth - width, 0)
+            else second.placeRelative(0, first.height)
+        }
+    }
+}
+
+@Composable
+private fun RequestButtons(
+    details: RequestDetails,
+    request: PendingRequest,
+    connection: Connected,
+    dispatch: SecretDispatch,
+) {
+    val enabled = !request.busy
+    fun submit(answer: Answer) = request.answer(connection, answer)
+    when (details) {
+        is RequestDetails.Secret ->
+            ButtonPair {
+                AnswerButton("Decline", "decline-secret", enabled) {
+                    request.secret(connection, details, dispatch, null)
+                }
+                AnswerButton("Give the secret", "give-secret", enabled, main = true) {
+                    request.show(connection, details)
+                }
+            }
+        is RequestDetails.Approval -> Unit
+        is RequestDetails.Trust ->
+            ButtonPair {
+                AnswerButton("Don't trust", "refuse-folder", enabled) {
+                    submit(Answer.Trust(false))
+                }
+                AnswerButton("Trust", "trust-folder", enabled, main = true) {
+                    submit(Answer.Trust(true))
+                }
+            }
+        is RequestDetails.Questions -> {
+            val responses = request.responses
+            val answer = Answer.Questions(responses.map { it.answer() })
+            val disabled =
+                when {
+                    !enabled -> "Sending the answer."
+                    responses.any { it.written.attempted != null } ->
+                        "Correct the answers over the limit."
+                    !answer.matches(details) -> "Answer every question."
+                    else -> null
+                }
+            ButtonPair {
+                AnswerButton("Dismiss", "dismiss-request", enabled) { submit(Answer.Dismiss) }
+                AnswerButton(
+                    "Send",
+                    "send-answer",
+                    disabled == null,
+                    main = true,
+                    modifier =
+                        Modifier.semantics {
+                            if (disabled != null) stateDescription = disabled
+                        },
+                ) {
+                    submit(answer)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun AnswerButton(
+    text: String,
+    tag: String,
+    enabled: Boolean,
+    modifier: Modifier = Modifier,
+    main: Boolean = false,
+    choose: () -> Unit,
+) =
+    Action(
+        text,
+        tag,
+        enabled = enabled,
+        look = if (main) Look.FILLED else Look.TONAL,
+        modifier = modifier.fillMaxWidth(),
+        onClick = choose,
+    )
+
+/** Keeps the answer where it stands while the person writes, or the keyboard would close. */
+private class FixedPlace {
+    private var fixed = false
+
+    fun of(fits: Boolean, writing: Boolean): Boolean {
+        if (!writing) fixed = fits
+        return fixed
+    }
+}
+
+@Composable
+private fun ApprovalAnswer(
+    details: RequestDetails.Approval,
+    request: PendingRequest,
+    connection: Connected,
+) {
+    val enabled = !request.busy
+    val instead =
+        request.instead.takeIf { SAY_INSTEAD in connection.features && !details.installsTools }
+    val writing = instead?.writing == true
+    val reaches = remember(details) { details.choices.reaches() }
+    val reach = reaches?.let { all ->
+        all.find { it.choice.id == request.reach } ?: all.first()
+    }
+    Column {
+        if (reaches != null && reach != null && reaches.show() && !writing) {
+            ReachLine(reaches, reach, enabled) { request.reach = it.choice.id }
+            HorizontalDivider(Modifier.padding(horizontal = 18.dp))
+        }
+        instead?.let { InsteadField(it, connection, enabled) }
+        Box(Modifier.padding(horizontal = 12.dp, vertical = 8.dp)) {
+            if (instead != null && writing) {
+                val refusal = details.choices.first { !it.allows }
+                AnswerButton(
+                    "Send",
+                    "send-instead",
+                    enabled && instead.problem == null,
+                    main = true,
+                ) {
+                    instead.send {
+                        request.answer(connection, Answer.Approval(refusal.id, it))
+                    }
+                }
+            } else
+                ApprovalButtons(details.choices, reach, enabled) {
+                    request.answer(connection, Answer.Approval(it.id))
+                }
+        }
+    }
+}
+
+/**
+ * The first choice that denies and the first that allows stand side by side, the rest under. With a
+ * [reach], its choice is the only one that allows.
+ */
+@Composable
+private fun ApprovalButtons(
+    offered: List<ApprovalChoice>,
+    reach: Reach?,
+    enabled: Boolean,
+    choose: (ApprovalChoice) -> Unit,
+) {
+    val choices =
+        remember(offered, reach) {
+            offered.inWords().mapNotNull {
+                when {
+                    reach == null || !it.allows -> it
+                    it.id == reach.choice.id -> it.copy(label = reach.button)
+                    else -> null
+                }
+            }
+        }
+    val deny = choices.firstOrNull { !it.allows }
+    val allow = choices.firstOrNull { it.allows }
+    @Composable
+    fun Choice(choice: ApprovalChoice, modifier: Modifier, quiet: Boolean = false) {
+        val text = remember(choice) { revealHidden(choice.label) }
+        val ambiguous = choices.any { it.label == choice.label && it.allows != choice.allows }
+        val name =
+            when {
+                !ambiguous -> text.text
+                choice.allows -> "${text.text}, allows"
+                else -> "${text.text}, denies"
+            }
+        val tag = "choice-${offered.indexOfFirst { it.id == choice.id }}"
+        val named = modifier.semantics {
+            contentDescription = name
+            if (!choice.allows) traversalIndex = 1f
+        }
+        val words: @Composable RowScope.() -> Unit = {
+            Text(
+                text,
+                Modifier.clearAndSetSemantics { this.text = text },
+                inlineContent = marks,
+                textAlign = TextAlign.Center,
+            )
+        }
+        if (quiet)
+            TextButton(
+                { choose(choice) },
+                named.heightIn(min = touchTarget).testTag(tag),
+                enabled,
+                colors =
+                    ButtonDefaults.textButtonColors(
+                        contentColor = MaterialTheme.colorScheme.onSurfaceVariant
+                    ),
+                content = words,
+            )
+        else
+            Action(
+                tag,
+                enabled,
+                if (choice.allows) Look.FILLED else Look.TONAL,
+                named,
+                { choose(choice) },
+                words,
+            )
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        val wide = Modifier.fillMaxWidth()
+        if (deny != null && allow != null)
+            ButtonPair {
+                Choice(deny, wide)
+                Choice(allow, wide)
+            }
+        else listOfNotNull(deny, allow).forEach { Choice(it, wide) }
+        for (choice in choices) if (choice !== deny && choice !== allow)
+            Choice(choice, wide, quiet = true)
+    }
+}
+
+@Composable
+private fun QuestionGroup(
+    question: Question,
+    index: Int,
+    response: Response,
+    enabled: Boolean,
+    update: ((Response) -> Response) -> Unit,
+) {
+    val title = remember(question) { revealHidden(question.text) }
+    Column(
+        Modifier.fillMaxWidth()
+            .testTag("question-$index")
+            .semantics {
+                contentDescription = title.text
+                isTraversalGroup = true
+            }
+            .then(if (question.multiple) Modifier else Modifier.selectableGroup())
+    ) {
+        question.header?.let { Explained(it) }
+        Text(
+            title,
+            Modifier.padding(bottom = 4.dp),
+            inlineContent = marks,
+            style = requestTitle,
+        )
+        if (question.multiple) Explained("Choose one or more")
+        for ((i, option) in question.options.withIndex()) {
+            val selected = option.label in response.selected
+            val label = remember(option) { revealHidden(option.label) }
+            val description = remember(option) { option.description?.let(::revealHidden) }
+            if (i > 0) HorizontalDivider()
+            val choose = { update { it.choose(option.label, question.multiple) } }
+            val action =
+                if (question.multiple)
+                    Modifier.toggleable(selected, enabled, Role.Checkbox) { choose() }
+                else Modifier.selectable(selected, enabled, Role.RadioButton, onClick = choose)
+            Row(
+                Modifier.fillMaxWidth()
+                    .heightIn(min = 48.dp)
+                    .clip(MaterialTheme.shapes.small)
+                    .testTag("option-$index-$i")
+                    .then(action)
+                    .semantics {
+                        contentDescription =
+                            listOfNotNull(label, description).joinToString("\n") { it.text }
+                    },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (question.multiple) Checkbox(selected, null, enabled = enabled)
+                else RadioButton(selected, null, enabled = enabled)
+                Column(Modifier.padding(start = 12.dp, top = 6.dp, bottom = 6.dp)) {
+                    Text(
+                        label,
+                        Modifier.clearAndSetSemantics { text = label },
+                        inlineContent = marks,
+                    )
+                    description?.let {
+                        Text(
+                            it,
+                            Modifier.clearAndSetSemantics { text = it },
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            inlineContent = marks,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+            }
+        }
+        if (question.written) {
+            if (question.options.isNotEmpty()) HorizontalDivider()
+            WrittenAnswer(
+                response.written,
+                if (question.options.isEmpty()) "Your answer" else "Something else",
+                "written-$index",
+                title.text,
+                enabled,
+            ) { text ->
+                update { it.write(text, question.multiple) }
+            }
+            response.written.warning("Answers", ProtocolLimits.MAX_WRITTEN_LENGTH)?.let {
+                MessageLine(it)
+            }
+        }
+    }
+}
+
+/** An answer in the person's own words, as one more line among the options. */
+@Composable
+internal fun WrittenAnswer(
+    draft: Draft,
+    hint: String,
+    tag: String,
+    question: String,
+    enabled: Boolean,
+    change: (String) -> Unit,
+) {
+    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+        TextField(
+            draft.text,
+            change,
+            Modifier.fillMaxWidth()
+                .layout { measurable, constraints ->
+                    val inset = fieldInset.roundToPx()
+                    val width = constraints.maxWidth + 2 * inset
+                    val field = measurable.measure(constraints.copy(width, width))
+                    layout(constraints.maxWidth, field.height) { field.place(-inset, 0) }
+                }
+                .testTag(tag)
+                .semantics { contentDescription = "$hint: $question" },
+            enabled,
+            placeholder = { Text(hint) },
+            leadingIcon = {
+                Icon(LineIcons.pencil, contentDescription = null, Modifier.size(20.dp))
+            },
+            isError = draft.attempted != null,
+            maxLines = 8,
+            colors = clearField(),
+        )
+    }
+}
+
+/** Puts the icon of the field, which has a fixed target around it, under the marks above it. */
+private val fieldInset = 14.dp

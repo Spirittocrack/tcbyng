@@ -1,0 +1,101 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { describe, expect, test } from "vite-plus/test";
+import { compatible, featuresInUse, serverFeatures } from "./version.ts";
+
+describe("compatibility", () => {
+  test("a server announces every feature it offers", () => {
+    expect(serverFeatures).toEqual([
+      "dictation",
+      "portForwardStreams",
+      "schedule-checks",
+      "clientRequests",
+      "browserActions",
+      "project-icons",
+      "dictation-engines",
+      "audio-attachments",
+      "favorites",
+      "read-aloud",
+      "automation-notifications",
+      "session-links",
+      "phones",
+      "phone-names",
+      "visualChecks",
+      "grown-items",
+      "timeline-edits",
+      "agent-fields",
+      "phoneDoor",
+      "github-sign-in",
+      "github-tool",
+      "saved-settings",
+      "new-folder",
+      "other-computers",
+      "git-folders",
+      "github-repositories",
+      "hub",
+      "hub-mcp",
+      "computer-links",
+      "hub-reach",
+      "image-read",
+      "session-ports",
+      "record",
+      "diagnostics",
+      "queue-edits",
+      "message-keys",
+      "changed-variables",
+      "changed-settings",
+      "queue-actions",
+      "record-receiver",
+      "guests",
+      "guest-notices",
+      "guest-loans",
+      "guests-outside",
+      "change-notices",
+      "conversation-search",
+      "dictation-recommend",
+      "say-instead",
+      "shared-projects",
+      "side-chats",
+      "terminal-read",
+      "devices",
+      "device-input",
+      "device-use",
+      "device-start",
+      "device-make",
+      "device-phones",
+      "device-pair",
+      "device-tools",
+      "builds",
+      "build-files",
+      "proofs",
+      "file-names",
+      "go-on",
+      "sessions-go-on",
+      "project-places",
+      "skills",
+      "project-choices",
+      "going-back",
+      "keep-runs",
+      "missions",
+    ]);
+  });
+
+  test("equal majors can talk, whatever else differs", () => {
+    expect(compatible({ protocol: 1 }, { protocol: 1 })).toBe(true);
+    expect(compatible({ protocol: 7 }, { protocol: 7 })).toBe(true);
+  });
+
+  test("different majors cannot, in both directions", () => {
+    expect(compatible({ protocol: 1 }, { protocol: 2 })).toBe(false);
+    expect(compatible({ protocol: 2 }, { protocol: 1 })).toBe(false);
+    expect(compatible({ protocol: 1 }, { protocol: 0 })).toBe(false);
+  });
+
+  test("the flags in use are those both sides announced", () => {
+    expect(featuresInUse({ features: ["a", "b", "c"] }, { features: ["c", "a", "d"] })).toEqual([
+      "a",
+      "c",
+    ]);
+    expect(featuresInUse({ features: [] }, { features: ["a"] })).toEqual([]);
+    expect(featuresInUse({ features: ["a", "a"] }, { features: ["a"] })).toEqual(["a"]);
+  });
+});

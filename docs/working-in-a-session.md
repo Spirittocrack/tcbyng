@@ -1,0 +1,469 @@
+# Working in a session
+
+A session is one conversation with an agent in a folder. It runs on the computer with the server.
+You can close the app or turn off your phone, and the agent goes on.
+
+## Ask
+
+Press **New session**, choose a folder, write what you want, and press **Send**. Say what the result
+should be and what must stay as it is.
+
+- Press Shift+Enter for a new line.
+- A message you did not send stays in the box, also after you close the app.
+- When the computer is not connected, "Waiting for connection" stands above the box. You can still
+  write and send. The message waits on your device and goes out once by itself when the computer is
+  back, also after you close the app. Until then you can change or remove it. Files can be attached
+  only while the computer is connected. On the phone, a message goes out in the background only while
+  the app stays connected there. Otherwise it goes out when you open the app again.
+- Type `@` to name a file from the folder, or `/` for the commands of the agent. On the desktop, `/`
+  works at the start of any word. It lists the skills, your saved prompts and the commands of the
+  agent, and gets shorter with each letter. Both are also in the menu of **+** there. Skills are
+  listed before the agent has started, and the commands of some agents only after its first answer.
+- Press **+**, then **Attach files or images** to add a picture or a file.
+- Press **+**, then **Saved prompts** to keep a text that you use often. It begins with what stands in
+  the box. Press a prompt to put it into the box, where you can still change it. Under a message of
+  your own, **Save as prompt** does the same. On the phone, press and hold the message for it. Your
+  prompts are the same on all your devices.
+- Press **Dictate** to speak instead of type. The first time, you download a speech model. On the
+  desktop, bars in the message box move with your voice, and point at them to see which model listens
+  and where. Press the stop button to keep the words in the box, **Send** to send them as soon as they
+  are written, or Escape to cancel. If nothing is heard for some seconds, the message box says so.
+  On the phone, the check mark keeps the words, **Send** sends them and the cross cancels.
+- On the desktop you can open another page while you speak. A bar at the top shows that Whaleshark
+  listens and which session it writes to. Press **Go back** to see the text, or **Stop** when you are
+  done. The text waits in its box until you send it.
+- Press **Voice conversation**, at the end of an empty message box, to talk and hear the answers. In a
+  new session, the first thing you say starts it. In **Settings**, then **Read aloud**, choose what
+  reads: a model on a computer, a cloud service, or this device's voice.
+
+## Read a long answer
+
+- The name of a file in an answer is a link when the file is in the folder. Press it to open the file,
+  at the line when the answer says one. A name that several files share stays plain, unless the answer
+  also writes the path of one of them.
+- **Your message** takes you back to what you asked, when it has scrolled away.
+  **Jump to latest** takes you to the end.
+- Under the last part of an answer you find **Copy**. On the desktop, point at the answer to see it.
+
+## Ask about a part of an answer
+
+Select some words of an answer. On the phone, hold a word and pull the handles, also across
+paragraphs. Above the words you find **Copy** and **Ask about this**. The second puts the words into the
+message box as a small label. Add more if you want, write your question and send. The agent gets the
+words as a quote above your question. Press the cross on a label to leave it out.
+
+## Change what you asked
+
+Every message of yours has a menu. On the desktop, point at the message and press **More**. On the
+phone, hold the message. An entry that the agent cannot do is not there.
+
+- **Edit and send again** puts the words and files back into the message box. Nothing changes until you
+  send. Then the new message takes the place of the old one, and what came after it leaves the
+  conversation. The files in the folder stay as they are.
+- **Go back to here** takes the message and all after it out of the conversation. It brings the files in
+  the folder back as they were then, and puts your words into the message box. If files would change
+  that the agent did not change itself, you see their names first.
+- **New session from here** makes a copy that knows the conversation up to the answer. It works in the
+  same folder.
+
+If the agent is working, the first two stop it. After you went back, press **Undo** at the end of the
+conversation to get everything back, also on another device. Undo is there until you send a new message.
+
+Files come back only in a Git repository, for the newest 50 messages and for 30 days. Whaleshark never
+touches your commits and branches, files that Git ignores, and files that look like keys. It keeps the
+files inside the repository, so `git push --mirror` would send them along; a normal push does not.
+
+Claude Code, Codex, OpenCode and Pi can do this. Other agents do not show it.
+
+## Ask something on the side
+
+A side chat lets you ask about a session while its agent goes on. It knows the conversation so far, and
+the session never sees what you ask there. On the desktop, choose **Side chat** in the menu of the
+session, or press Ctrl+Shift+S. You can also select some words and press **Ask in side chat**. On the
+phone, pull the conversation up past its end and let go, or choose **Side chat** in the menu. For some
+words, hold them and press **Side chat**.
+
+- It can read the files and changes in the folder of the session, and change nothing. It leaves files
+  that look like keys alone.
+- It stays when you close it. **New side chat** and **Delete side chat** are in its menu.
+- It uses the model of the session, and its cost counts in **Usage**. In a long conversation, the first
+  answer of Codex and Pi costs more. The side chat says so before you ask.
+- Claude Code, Codex, OpenCode and Pi can do this. Other agents do not show it.
+
+## Listen to an answer
+
+On the phone, press **Read aloud** below an answer, beside **Copy** and **Share**. The first time,
+**Settings**, then **Read aloud** opens, where you choose a voice.
+
+- A bar at the top goes back, pauses, goes on to the next paragraph, changes the speed and stops.
+- It goes on when you open another page, leave the app or lock the phone. The lock screen has the same
+  buttons, and never shows what is read.
+- It pauses for a call and for the sound of another app.
+- Code is left out, unless you turn off **Skip code blocks** in the settings.
+
+## Answer the agent
+
+Sometimes a session needs you. It waits until you answer. On the desktop the request is a card in the
+conversation. Press its title to fold it. When you scroll away from it, a button above the message box
+takes you back.
+
+After your answer you see how many other sessions need you, for example **2 more need you · Next**,
+above the message box. Press it to open the next one, also when that is on another computer.
+It goes away when you write or leave the session.
+
+- **Approval:** the agent wants to run a command or change a file. The title says in one sentence what
+  will happen, for example "Push the branch fix-sign-in to GitHub?". The whole command is below it.
+  When the title is "Run this command?", Whaleshark is not sure what the command does, so read it.
+  Then press **Allow** or **Deny**. The line above the buttons sets how far your yes
+  reaches, if the agent offers more than this one time. If you write or say what to do instead, the
+  button becomes **Send**: the agent does not do it, and gets your words. Files
+  that the agent wants to read, or edit, at the same time are one approval with a tick for each.
+  Remove the tick of a file to refuse it. Each command keeps an approval of its own.
+- **Question:** choose an answer or write your own, then press **Send answer**, or **Send answers** when
+  there are several. **Dismiss** lets the agent go on without one.
+- **Secret:** the agent needs a password or key. Press **Provide** or **Decline**.
+
+## When the agent fails
+
+The end of the conversation says why the agent stopped. **Details** has the words of the error itself.
+
+- **Try again** carries on where the agent stopped. To use another model, choose it in the message box
+  first.
+- **Go on then** appears when a usage limit stopped the agent and Whaleshark knows when the limit
+  ends. The session then goes on by itself. Press **Undo** to take that back, or just write.
+
+## Steer, queue and stop
+
+You can write while the agent works.
+
+| What you want                      | Desktop                | Phone                                      |
+| ---------------------------------- | ---------------------- | ------------------------------------------ |
+| Correct it now                     | **Send now**, or Enter | **Send now**                               |
+| Send a message when it is finished | Alt+Enter              | Hold **Send now**, then **Send when done** |
+| Stop it                            | **Stop**               | **Stop**                                   |
+
+Some agents cannot be corrected while they work. The button then says **Send when done**.
+
+Messages that wait are rows above the message box.
+
+- Press a row to change its text. It keeps its place.
+- **Send now** gives it to the agent at once. It is missing while an agent works that cannot be corrected.
+- The cross removes it. The row then says **Removed** and offers **Undo** for a few seconds.
+- To change the order, drag the handle of a row on the desktop, or hold a row on the phone and move it.
+
+You cannot change or send a report or a question of a subagent that waits there, only move or remove it.
+
+## See where a session stands
+
+On the desktop, the session summary beside the conversation shows the agent's to-do list, the computer
+and the branch, the changes, the subagents, the pull requests and issues, how full the context is and
+what is left of your limit. Press a line to open what it names. **Session summary** at the top shows
+or hides it. In a small window the same button opens it over the page.
+
+## Follow the subagents on the phone
+
+An agent can give parts of the work to other agents, its subagents. In the conversation they are a
+line with a robot. Press it to see what each one was asked, how it went and its report.
+
+While some run, a line at the top of the conversation says how many. Press **Show** for all of them.
+**Subagents** in the menu of the session shows the earlier ones too. A subagent that has a session of
+its own opens that session, with all its steps. In the list of sessions it stands under the session
+that started it, and shows by itself only when it needs you.
+
+To end one, press **Stop** beside it. What it has already changed stays. Not every agent can stop a
+single subagent. Then there is no such button.
+
+## See what changed
+
+On the desktop, press **Tools pane** and open **Changes**. Choose what to see: **Last turn**, **This
+session**, **Not committed** or **Against base branch**. On the phone, choose
+**Changes** in the menu of a session: all changed files are on one page, and tapping the name of a
+file folds it. A changed picture shows before and after.
+
+In a changed line, the words that changed stand out. When you have read a file, mark it as **Seen**: it
+folds, and it opens again by itself when it changes. These marks stay on the device you set them on.
+
+If you do not like a change, comment on its line:
+
+1. On the desktop, click the number of the line. On the phone, tap the line.
+2. Write what you want and press **Add**. The comment waits under its line. You can change it, remove
+   it, and add more.
+3. Press **Send comments**. All of them go to the session in one message, each with its file and line.
+   To write more around them, choose **Add to message** instead, in the menu of the page on the phone.
+
+Comments that wait stay on that device, also after you close the app. Any key in them is hidden there.
+The desktop remembers whether long lines wrap.
+
+## Find a file, or words in one
+
+Open **Files** in the tools pane, or on the phone in the menu of the session. It shows the whole
+folder, and a changed or new file says so. Type in the field at the top: files with that name come
+first, then the lines that hold those words. The choices **Match case** and **Regular expression**
+appear once you type, and count for the words only. On the phone they are behind the button in the
+field.
+
+## Commit, push and open a pull request
+
+On the desktop, open **Git** in the tools pane. The message is written for you when you open it. Change
+it if you like: what you typed stays. The button with the wand writes it again, and **Undo** brings your
+own text back.
+
+1. Press **Commit and push**. All changes go in, or only the staged files when you staged some.
+2. The button becomes **Open a PR**. The title and the description are written for you too.
+3. The pull request then stands there with its checks.
+
+The arrow beside the button has the other ways: only commit, do all of it in one go, or choose files. If
+the session works on the main branch, the button says so, and **Start a branch** moves the changes to a
+new branch first.
+
+A new file that most likely holds a secret, such as `.env` or a private key, is left out of a commit of all
+files, and is not read for the text. The page says so. Press **Include** to take it in, or stage it by hand.
+
+### From the phone
+
+1. In the menu of the session, choose **Changes**. The text of the commit is written for you. Change
+   it if you like. The wand writes it again.
+2. Press **Commit and push**. On the main branch the button says so, and **Start a branch** moves the
+   changes to a new branch first.
+3. The button then offers **Open a PR**. After that the PR stands there with its checks.
+
+The arrow beside the button has the other ways: only commit, do it all in one go, or choose files. A
+file that is left out because it likely holds a secret stands below the button, with **Include**.
+
+**Fetch**, **Pull** and **Push** are in the menu of that page too. If files are in conflict, **Ask the
+agent** puts a request into the message box.
+
+## Look at pictures
+
+A session shows the pictures you sent and the pictures from your folder that the agent puts in an
+answer. PNG, JPEG, GIF and WebP pictures of up to 10 MB are shown. A picture from the web stays a
+link, because loading it would tell the website that you read the message.
+
+On the desktop, press a picture to see it over the whole window. There you can zoom, go to the next
+one of the same message with the arrow keys, and save it.
+
+**Files** shows picture files too. The phone also shows them in the changes, where a GIF does not move.
+Press a picture on the phone to open it. Pinch or press twice to zoom, and swipe for the next one of
+the same message. You can share it or save it to the phone.
+
+## Look at what the agent built
+
+When an agent has built something that you can see, its reply can show a card with its recommendation.
+The card holds a video, a picture, a picture before the change and one after it, or a prototype to try.
+You can also ask for one. The desktop app and the phone app both show the cards.
+
+1. Press the card. What the agent built opens over the whole window.
+2. Press the place that should be different, and type or say what you want there. Each note has a number,
+   on the picture and in the list. Press it to change it, or remove it. A prototype works as you try it.
+   Choose **Mark it** to mark a place on it. Prototypes do not open in a plain browser. A video stops where
+   you press it, and each note remembers its moment.
+3. Press **Send my notes**. The agent gets them as one message, with a picture of each marked place when
+   it can take pictures. If nothing should change, press **Take it**.
+
+A video shows the screen of an Android device while the agent uses it, for at most 3 minutes. What the
+agent says about it is below the picture. The button at the end of the line of time reads it aloud with
+your voice for **Read aloud**, and the video waits for a sentence that takes longer.
+
+Notes that you have not sent stay while the window is open. The pictures and videos stay on the computer of the
+session and are deleted with it. When all of them take more than 2 GiB, the oldest are removed first.
+
+## Ask about lines of a terminal
+
+On the desktop, select lines in the terminal and press **Ask about this**. They wait in the message
+box, so write what you want to know and send it.
+
+If a session has no terminal, press **Start a terminal** in the bottom pane.
+
+## Use the terminal on the phone
+
+1. In the menu of the session, choose **Terminal**. It shows the same terminals as the desktop, with
+   what they printed before. The first time, a new one starts in the folder of the session.
+2. Tap the terminal to open the keyboard. The row above it has the keys that a phone lacks. **Stop**
+   ends what runs, as Ctrl+C does. **All keys** shows the others. **ctrl** and **alt** hold for the
+   next key.
+3. Press and hold to select and copy. **Paste** is in the menu, and asks first when the text has more
+   than one line.
+
+To ask about what a terminal printed, choose **Ask about lines** in its menu, then tap the first and
+the last line. For one line, tap it twice. The lines wait in the message box. If the menu does not have
+it, update Whaleshark on the computer.
+
+The menu also opens another terminal, makes the text larger or smaller, and closes the terminal. If
+the connection is lost, the terminal goes on when it is back.
+
+## See a page on the phone
+
+When the agent builds a web page, you can look at it on the phone while its program runs on the
+computer.
+
+1. In the menu of the session, choose **Browser**. It lists the ports of the programs that the session
+   started. Press one, or type an address such as `localhost:5173`.
+2. The buttons below the page go back, go forward, load it again and show it as wide as on a desktop.
+3. If something is wrong, press the camera. A picture of the page goes into the message box, and you
+   write what to change.
+
+Only what comes from that one port loads. Fonts and scripts from the internet, other ports, pages with
+https, downloads and choosing a file do not work here. What the page stored on the phone is deleted
+when you close it. If the phone asks for it, update **Android System WebView** in the Play Store.
+
+The page comes through the connection that the app already has. **Allow port forwarding** in the
+settings of the computer turns this off.
+
+## Use an Android emulator or phone
+
+You can see and use the Android emulators of the session's computer, and the phones that are connected
+to it, beside the conversation, also when that computer is somewhere else.
+
+On the desktop:
+
+1. Open the tools pane and choose **Device**. If one emulator runs, you see its screen at once.
+   Otherwise choose one from the list, or press **Start** beside one that is off. It shows when it is
+   ready.
+2. Click and drag on the screen as you would with a finger, and turn the wheel to scroll. After a
+   click your keyboard types on the device, until you click somewhere else. Escape goes back.
+3. Above the screen are **Back**, **Home** and **Turn the device**. Press the last again to turn it
+   back. The camera adds a picture of the screen to your message.
+4. Press the name above the screen to see the list again.
+5. Choose **Open in a window of its own** to put the device beside other programs. It stays there
+   when you go to another session. **Back beside the conversation** brings it back.
+
+In the phone app, the list and what you can do with it are the same. The phone that you hold is not in
+its list.
+
+1. Open the menu of the session and choose **Device**, or press the small phone next to what the agent
+   does. It shows the device that the agent of the session uses. If none is in use and several run,
+   you choose one from the list. If none runs, press **Start** beside one, and it shows when it is
+   ready.
+2. On an unfolded phone, the conversation stays beside it. When the device is held sideways, it fills
+   the whole screen of a phone. Press the screen to see the way back.
+3. Press **Take control** to use the device with your fingers. A blue line around it shows that you
+   control it. Under it are **Back on the device**, **Home on the device**, **Turn the device** and the
+   keyboard of the phone.
+4. Press **Give back** when you are done, or go back once. An agent then goes on.
+
+The list has the emulators that Android Studio or its tools made on that computer, and those that you
+made here. Whaleshark never changes or removes one of Android Studio. Emulators start without a window on that computer. One runs at a time, as each needs
+4 to 5 GB of memory. **Emulators at once** below the list allows two or three. One for which there is
+no room waits until another one stops, and the list says for which.
+
+An emulator that you started, here or in another program, runs until you stop it. One that an agent
+started stops when nobody has used or watched it for 30 minutes, or when another one needs its place.
+Those that were started here also stop with the server. The list says so when an emulator stopped by
+itself, and it stays off until you or an agent start it again.
+
+Press **New emulator** for one of a size, a version of Android and an amount of memory that you
+choose. The list has the versions whose system images are on that computer. The
+button beside such an emulator opens its settings, where you can also delete it. Another version of
+Android begins empty: the apps and data on it are deleted.
+
+Emulators need a computer with macOS, or with Linux and an Intel or AMD processor. If Linux keeps them
+locked, the list shows the command that unlocks them.
+
+### Install the Android tools
+
+A computer needs Google's tools for Android, which come with Android Studio. If it has none, Whaleshark
+installs them for you:
+
+1. Open the tools pane and choose **Device**, or in the phone app choose **Devices** in the menu of the
+   session. It says how much there is to download and how much space it takes on the disk.
+2. Press **Read Google's terms** if you want to read them first.
+3. Press **Accept and install**. The rest goes on by itself, also when you close the app. A first
+   emulator is then in the list, and you press **Start** beside it.
+
+A download that was interrupted goes on where it stopped. When the computer already has a part of the
+tools, only what is missing is offered, under **New emulator** in the list. A computer that cannot run
+emulators gets only the small program that reaches phones.
+
+For an emulator with another version of Android, press **New emulator** and open the list beside
+**Android**, which in the phone app is a page of its own. It also shows the versions that Google has and
+how much each is to download. Choose one and press **Accept and install**. The emulator is in the list
+once the download is done.
+
+When an agent needs a device and the tools are missing, it asks you in the conversation. The size and
+Google's terms stand there too. Only you can accept them, also in a session where the agent may do
+everything. The agent waits until the tools are installed, and then goes on. With **Not now** it goes on
+without a device.
+
+Everything goes into the folder `~/.whaleshark/android` on that computer. Whaleshark never changes an
+Android Studio that is there, and uses its tools first. To remove the tools again, delete the emulators
+that you made here, and then that folder.
+
+### Try a build
+
+Ask the agent for a build that you can try. When it has built the app, its reply shows a card with the
+name of the app. An agent can also offer a build by itself when something is ready for you. Nothing
+opens until you choose it.
+
+1. Press **Open here**. Whaleshark installs the app on an emulator and opens it beside the
+   conversation. It takes the emulator that runs, or starts one.
+2. The arrow beside the button lists the devices that can open it, also your own phone when it is
+   connected. Choose one of them.
+3. While the app is open, **Show** brings you back to it.
+
+In the phone app, **Install on this phone** brings the app to the phone itself. Android asks before it
+installs it, and the first time also whether Whaleshark may install apps. Google may offer to scan an
+app that it has not seen before. After **Open here** on a narrow screen, press **Show** to see the app.
+
+A build of the Whaleshark app itself can take the place of the app that you are using. Whaleshark closes
+for a moment while the phone installs it. If it does not come back by itself, open it again. The card then
+says that the build is installed.
+
+The card keeps the app as it was when the agent offered it. When the agent offers a newer build of the
+same app, use the newer card.
+
+### Your own phone
+
+Press **Connect a phone** in the list. In the phone app, this is for another phone than the one that you
+hold. There are two ways:
+
+- **With a cable.** Plug the phone into the session's computer. It asks **Allow USB debugging?**. Say
+  yes, and it is in the list. On Linux the list may say that the USB rules for Android are missing. On
+  Ubuntu, `sudo apt-get install android-sdk-platform-tools-common` adds them. Other systems have them
+  in a package of their own. Plug the phone in again afterwards.
+- **Over Wi-Fi.** On the phone, open **Wireless debugging** in the developer options, choose **Pair
+  device with pairing code**, and type the code into Whaleshark. If the computer does not find the
+  phone, for example because it is in another network, the app asks for the address that the phone
+  shows. A phone in the same network connects by itself from then on, while its wireless debugging is
+  on.
+
+A phone that `adb` already reaches is there too. A phone opens only when you choose it.
+
+Whaleshark leaves your phone as it was:
+
+- Looking at it does not turn its screen on. Click the screen for that, or touch it. A locked phone stays locked
+  until you unlock it, there or here.
+- **Turn the device** ends when nobody uses the phone from here any more. It then turns as before.
+- Letters that the keyboard of the phone does not have go through its clipboard, which gets back the
+  text that was in it. A picture in the clipboard is lost.
+
+While an agent works on your phone, the screen stays on, and other apps that help with reading the
+screen, such as TalkBack, pause for the seconds in which the agent reads it.
+
+On a slow connection, on mobile data, or when the computer is very busy, the picture becomes smaller so
+that it stays in time. Nothing is sent while nobody looks.
+
+Agents can use a device too. Ask one to try your app: it starts an emulator, installs and opens the app, taps and types,
+reads the screen and the log, and looks at pictures of it. In the modes **Ask for everything** and
+**Accept edits** it asks you before each action. One agent at a time uses a device, and another one waits.
+An agent uses your own phone only when it names it, so say so when you want that.
+
+The line under the device says what the agent does there. You always come first: when you touch the
+device, the agent waits. Press **Give back** to let it go on. It also goes on by itself 30 seconds
+after your last touch. It still sees the screen meanwhile.
+
+## Worktrees
+
+A worktree is a second copy of your folder, with its own branch in Git. Use one when two agents work
+at the same time, or when the folder itself must stay as it is.
+
+- In a new session, choose **In a new worktree** below the message box before you send.
+- In a session that already runs, choose **Move to worktree…**.
+- When you are done, choose **Remove worktree…**. Whaleshark warns you if work would be lost.
+
+A worktree does not hold files that Git ignores, such as installed packages. In **Settings**, then
+**Folders**, you can name ignored files to copy.
+
+## Keep order
+
+Press Ctrl+K to find a session, a folder or a command. The menu of a session has **Pin**,
+**Snooze** and **Archive**. An archived session is not deleted.

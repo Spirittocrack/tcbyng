@@ -1,0 +1,732 @@
+package io.github.wilsonwan.whaleshark
+
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.res.Resources
+import androidx.activity.compose.setContent
+import androidx.compose.runtime.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.*
+import io.github.wilsonwan.whaleshark.protocol.SessionMethods
+import io.github.wilsonwan.whaleshark.saved.Setting
+import io.github.wilsonwan.whaleshark.saved.Settings
+import io.github.wilsonwan.whaleshark.sessions.FakeMachine
+import io.github.wilsonwan.whaleshark.sessions.ScriptedMcp
+import io.github.wilsonwan.whaleshark.theme.WhalesharkTheme
+import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Test
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.annotation.Config
+
+class SettingsScreenTest : ShellFixture() {
+    private suspend fun TestScope.connected(
+        vararg extra: JsonObject,
+        prepare: FakeMachine.() -> Unit = {},
+    ): FakeMachine {
+        val fake =
+            FakeMachine(
+                backgroundScope,
+                listOf(FakeMachine.project(), FakeMachine.session("s")) + extra,
+            )
+        fake.prepare()
+        fake.connect()
+        supply(fake)
+        openSavedMachine()
+        settle()
+        return fake
+    }
+
+    private fun TestScope.settle() {
+        repeat(4) {
+            compose.waitForIdle()
+            testScheduler.runCurrent()
+        }
+    }
+
+    private fun text(value: String) = compose.onNodeWithText(value, substring = true)
+
+    private fun FakeMachine.lastChange() = params("settings.update").last()
+
+    @Test
+    fun theListShowsCurrentValuesAndSearchFindsSideSheetPlaces() = runTest {
+        connected(FakeMachine.settings()) {
+            mcpServers(
+                ScriptedMcp().apply {
+                    has("files")
+                    has("docs", enabled = false)
+                }
+            )
+        }
+        tap("side-sheet-open")
+        tap("settings-open")
+        settle()
+        fun reach(entry: String) =
+            tag("settings-list").performScrollToNode(hasTestTag("settings-$entry"))
+        reach("mcp")
+        text("1 of 2 on").assertExists()
+        reach("appearance")
+        text("Automatic").assertExists()
+        tag("settings-lock").assertTextContains("Off")
+        tag("settings-notifications")
+            .assertTextContains(if (compose.activity.notifications.allowed) "On" else "Off")
+        tag("settings-search").assertDoesNotExist()
+        tap("settings-search-open")
+        tag("settings-search").performTextInput("fold")
+        tag("settings-projects").assertExists()
+        tag("settings-mcp").assertDoesNotExist()
+        tag("settings-search").performTextReplacement("nothing like this")
+        text("No settings match.").assertExists()
+        tap("settings-search-close")
+        tag("settings-search").assertDoesNotExist()
+        reach("mcp")
+    }
+
+    @Test
+    fun agentsAreAPageOfSettingsAndBackGoesWhereThePersonCameFrom() = runTest {
+        connected()
+        val group = settingsMatches("").filter { it.group == "Agents" }
+        assertEquals("agents", group.first().id)
+        tap("side-sheet-open")
+        tap("settings-open")
+        tag("settings-agents").performScrollTo().performClick()
+        awaitTag("agents")
+        settle()
+        tag("agent-fake").assertExists()
+        tap("back")
+        tag("settings").assertExists()
+        tap("back")
+        openSettings("agents")
+        awaitTag("agents")
+        tap("back")
+        tag("settings").assertDoesNotExist()
+        tag("home").assertExists()
+    }
+
+    @Test
+    fun withoutAConnectionThePageOfTheAgentsSaysWhatToDo() {
+        tap("side-sheet-open")
+        tap("settings-open")
+        tag("settings-agents").performScrollTo().performClick()
+        text("Add a connection to see its agents.").assertExists()
+    }
+
+    @Test
+    fun searchFindsAboutByTheNameOfEachOfItsRows() {
+        val rows =
+            listOf(
+                "Version",
+                "Check for updates",
+                "Check now",
+                "What's new",
+                "Connections",
+                "Getting started",
+                "Report a problem",
+                "Copy details for a bug report",
+                "Source code",
+                "Licence",
+                "Open source licences",
+            )
+        for (row in rows) assertTrue(row, settingsMatches(row).any { it.id == "about" })
+        assertTrue(settingsMatches("protocol").isEmpty())
+    }
+
+    @Test
+    fun theLicencesCanBeSearchedAndReadInFull() = runTest {
+        connected()
+        tap("side-sheet-open")
+        tap("settings-open")
+        tap("settings-search-open")
+        tag("settings-search").performTextInput("licences")
+        tap("settings-about")
+        tag("about-licences").performScrollTo().performClick()
+        awaitTag("licence-AndroidX")
+        tag("licences-search").performTextInput("ktor-io bsl")
+        text("No matching licences").assertExists()
+        tag("licences-search").performTextReplacement("ktor-io")
+        tag("licence-AndroidX").assertDoesNotExist()
+        tag("licence-Whaleshark").assertExists()
+        tap("licence-Ktor")
+        awaitTag("licence-text")
+        tag("licence-text").assertTextContains("Apache License", substring = true)
+        text("io.ktor:ktor-io-jvm").assertExists()
+    }
+
+    @Test
+    fun anAppWithoutItsLicencesSaysSo() {
+        val withoutFiles =
+            object : ContextWrapper(RuntimeEnvironment.getApplication()) {
+                override fun getApplicationContext() = this
+
+                override fun getAssets() = Resources.getSystem().assets
+            }
+        var page by mutableStateOf(LICENCES)
+        compose.runOnUiThread {
+            compose.activity.setContent {
+                WhalesharkTheme {
+                    CompositionLocalProvider(LocalContext provides withoutFiles) {
+                        if (page == LICENCES) LicencesPage({}, {}) else LicencePage("Ktor", {})
+                    }
+                }
+            }
+        }
+        for (each in listOf(LICENCES, LICENCE)) {
+            compose.runOnIdle { page = each }
+            compose.waitUntil(10_000) {
+                compose
+                    .onAllNodesWithText("The licences are missing from this app.", substring = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            }
+        }
+    }
+
+    @Test
+    fun aLicenceLosesItsLineWrapsButKeepsItsParagraphsItemsAndCopyrightLines() {
+        val text =
+            """
+            Copyright 2024 The First Authors of This Example
+            Copyright 2025 The Second Authors of This Example
+
+                Use it under these two conditions, which hold for
+                every copy:
+                1. Keep this notice in each of the copies you make,
+                   and in their documentation.
+                2. Ask nobody.
+            """
+                .trimIndent()
+        assertEquals(
+            """
+            Copyright 2024 The First Authors of This Example
+            Copyright 2025 The Second Authors of This Example
+
+            Use it under these two conditions, which hold for every copy:
+            1. Keep this notice in each of the copies you make, and in their documentation.
+            2. Ask nobody.
+            """
+                .trimIndent(),
+            text.withoutLineWraps(),
+        )
+    }
+
+    @Test
+    fun aServerSettingIsSavedAndShownWithoutAnAppliesToChoice() = runTest {
+        val fake = connected(FakeMachine.settings())
+        openSettings("new-sessions")
+        settle()
+        text("Applies to").assertDoesNotExist()
+        tap("default-mode")
+        tap("mode-auto")
+        settle()
+        assertEquals(
+            "auto",
+            fake.lastChange().getValue("defaultPermissionMode").jsonPrimitive.content,
+        )
+        tag("default-mode").assertTextContains("auto".modeName(), substring = true)
+        tap("continue-after-limit")
+        settle()
+        assertTrue(fake.lastChange().getValue("continueAfterLimit").jsonPrimitive.boolean)
+    }
+
+    @Test
+    fun suggestingTheNextPromptIsAServerSwitchOnlyWhereTheServerKnowsIt() = runTest {
+        val fake = connected(FakeMachine.settings())
+        openSettings("new-sessions")
+        settle()
+        tag("prompt-suggestions").assertIsOn()
+        text("Codex uses a little of your usage for each.").assertExists()
+        tap("prompt-suggestions")
+        settle()
+        tag("prompt-suggestions").assertIsOff()
+        assertEquals(
+            JsonObject(mapOf("promptSuggestions" to JsonPrimitive(false))),
+            fake.lastChange(),
+        )
+    }
+
+    @Test
+    fun portForwardingIsAServerSwitch() = runTest {
+        val fake = connected(FakeMachine.settings("allowPortForwardStreams" to JsonPrimitive(true)))
+        openSettings("new-sessions")
+        settle()
+        tag("port-forwarding").performScrollTo().assertIsOn().performClick()
+        settle()
+        assertEquals(
+            JsonObject(mapOf("allowPortForwardStreams" to JsonPrimitive(false))),
+            fake.lastChange(),
+        )
+    }
+
+    @Test
+    fun keepingAwakeIsAServerSwitch() = runTest {
+        val fake = connected(FakeMachine.settings())
+        openSettings("new-sessions")
+        settle()
+        tag("keep-awake").assertIsOn()
+        tap("keep-awake")
+        settle()
+        tag("keep-awake").assertIsOff()
+        assertEquals(JsonObject(mapOf("keepAwake" to JsonPrimitive(false))), fake.lastChange())
+    }
+
+    @Test
+    fun anOlderServerHasNoSuggestionSwitch() = runTest {
+        val current = FakeMachine.settings()
+        val older = current.getValue("data").jsonObject - "promptSuggestions" - "keepAwake"
+        connected(JsonObject(current + ("data" to JsonObject(older))))
+        openSettings("new-sessions")
+        settle()
+        tag("default-mode").assertExists()
+        tag("prompt-suggestions").assertDoesNotExist()
+        tag("keep-awake").assertDoesNotExist()
+    }
+
+    private fun api(kind: String) = buildJsonObject {
+        put("kind", kind)
+        put("address", "https://models.example.com/v1")
+        put("model", "swift")
+    }
+
+    @Test
+    fun titleWritersUseOnlyCapableAgentsAndSaveOnlyTheWriter() = runTest {
+        val fake =
+            connected(
+                FakeMachine.settings("titleWriter" to JsonNull, "titleApi" to api("openai"))
+            ) {
+                agents =
+                    catalogue(
+                        capable("fake"),
+                        capable("other", "models").changed { put("canWriteTitles", true) },
+                    )
+                models["other"] =
+                    listing(startsAt(model("o", "low", "max", default = true), "low"), model("p"))
+                titleKeySet = true
+            }
+        openSettings("new-sessions")
+        settle()
+        text("swift at https://models.example.com/v1. Key set.").assertHasClickAction()
+        tag("title-writer").assertTextContains("Each session’s agent").performClick()
+        settle()
+        tag("writer-session").assertIsSelected()
+        tap("all-models")
+        tag("agent-fake").assertDoesNotExist()
+        tap("agent-other")
+        settle()
+        assertTrue(fake.params("settings.update").isEmpty())
+        tap("model-id-o")
+        settle()
+        assertEquals(
+            Json.parseToJsonElement(
+                """{"titleWriter":{"agent":"other","model":"o","thinkingLevel":"low"}}"""
+            ),
+            fake.lastChange(),
+        )
+        tap("title-writer")
+        settle()
+        tag("thinking").performSemanticsAction(SemanticsActions.SetProgress) { check(it(1f)) }
+        settle()
+        assertEquals(
+            JsonPrimitive("max"),
+            fake.lastChange().getValue("titleWriter").jsonObject["thinkingLevel"],
+        )
+        tap("short-other-p")
+        settle()
+        assertEquals(
+            Json.parseToJsonElement(
+                """{"titleWriter":{"agent":"other","model":"p","thinkingLevel":null}}"""
+            ),
+            fake.lastChange(),
+        )
+        tap("title-writer")
+        settle()
+        tap("short-other-o")
+        settle()
+        tag("title-writer").assertTextContains("Agent other · Name o · Think low")
+        tap("title-writer")
+        settle()
+        tap("writer-api")
+        settle()
+        assertEquals(buildJsonObject { put("titleWriter", "api") }, fake.lastChange())
+        dismissSheet("Written by")
+        settle()
+        tag("title-writer").assertTextContains("Model by API key · swift")
+        text("Session text goes to https://models.example.com/v1.").assertExists()
+        tap("title-writer")
+        settle()
+        tap("writer-session")
+        settle()
+        assertEquals(buildJsonObject { put("titleWriter", JsonNull) }, fake.lastChange())
+    }
+
+    @Test
+    fun choosingTheApiWhileAnAgentsModelsLoadSavesOnlyTheApi() = runTest {
+        val fake =
+            connected(
+                FakeMachine.settings("titleWriter" to JsonNull, "titleApi" to api("openai"))
+            ) {
+                agents =
+                    catalogue(capable("other", "models").changed { put("canWriteTitles", true) })
+                models["other"] = listing(model("o", default = true))
+            }
+        val held = fake.hold("agents.models")
+        openSettings("new-sessions")
+        settle()
+        tap("title-writer")
+        settle()
+        text("Loading models…").assertExists()
+        tap("writer-api")
+        settle()
+        held.complete(Unit)
+        settle()
+        assertEquals(
+            buildJsonObject { put("titleWriter", "api") },
+            fake.params("settings.update").single(),
+        )
+    }
+
+    @Test
+    fun aMissingConnectionIsNotOfferedAndARefusalKeepsTheStoredWriter() = runTest {
+        val fake = connected(FakeMachine.settings("titleWriter" to JsonPrimitive("api")))
+        openSettings("new-sessions")
+        settle()
+        text("Set up the model by API key.").assertExists()
+        tap("title-writer")
+        settle()
+        tag("writer-api").assertDoesNotExist()
+        fake.failNext("settings.update", "unsupported", "Writer refused.")
+        tap("writer-session")
+        settle()
+        compose.onNode(hasText("Writer refused.") and hasAnyAncestor(isDialog())).assertExists()
+        dismissSheet("Written by")
+        settle()
+        text("Writer refused.").assertExists()
+        tag("title-writer").assertTextContains("Model by API key")
+    }
+
+    @Test
+    fun anthropicWithoutAKeyNeedsAttention() = runTest {
+        connected(
+            FakeMachine.settings(
+                "titleWriter" to JsonPrimitive("api"),
+                "titleApi" to api("anthropic"),
+            )
+        )
+        openSettings("new-sessions")
+        settle()
+        text("swift at https://models.example.com/v1. Key not set.").assertExists()
+        text("Anthropic needs a key.").assertExists()
+    }
+
+    @Test
+    fun anUnknownWriterIsNotResetWhenChangingPermissions() = runTest {
+        val fake =
+            connected(
+                FakeMachine.settings(
+                    "titleWriter" to JsonPrimitive("later"),
+                    "titleApi" to api("openai"),
+                )
+            )
+        openSettings("new-sessions")
+        settle()
+        tag("title-writer").assertTextContains("Unknown writer")
+        tap("default-mode")
+        tap("mode-full-access")
+        settle()
+        assertEquals(setOf("defaultPermissionMode"), fake.lastChange().keys)
+        tag("title-writer").assertTextContains("Unknown writer")
+        text("swift at https://models.example.com/v1. Key not set.").assertExists()
+    }
+
+    @Test
+    fun aPermissionFailureDoesNotAppearInTheTitleWriterSheet() = runTest {
+        val fake = connected(FakeMachine.settings("titleWriter" to JsonNull))
+        openSettings("new-sessions")
+        settle()
+        fake.failNext("settings.update", "invalid_params", "Permission refused.")
+        tap("default-mode")
+        tap("mode-full-access")
+        settle()
+        text("Permission refused.").assertExists()
+        tap("title-writer")
+        settle()
+        tag("writer-session").assertIsSelected()
+        compose
+            .onNode(hasText("Permission refused.") and hasAnyAncestor(isDialog()))
+            .assertDoesNotExist()
+    }
+
+    @Test
+    fun aFailedKeyCheckDoesNotClaimTheKeyIsMissing() = runTest {
+        connected(
+            FakeMachine.settings(
+                "titleWriter" to JsonPrimitive("api"),
+                "titleApi" to api("anthropic"),
+            )
+        ) {
+            failNext("titleApi.state", "unsupported", "Status unavailable.")
+        }
+        openSettings("new-sessions")
+        settle()
+        text("Could not check the key.").assertExists()
+        text("Anthropic needs a key").assertDoesNotExist()
+    }
+
+    @Test
+    fun longConnectionValuesLeaveThePickerUsable() = runTest {
+        val address = "https://models.example.com/" + "workspace-".repeat(9) + "v1"
+        val model = "organisation/" + "extended-context-".repeat(8) + "latest"
+        val connection =
+            api("openai").changed {
+                put("address", address)
+                put("model", model)
+            }
+        connected(
+            FakeMachine.settings("titleWriter" to JsonPrimitive("api"), "titleApi" to connection)
+        ) {
+            agents = catalogue(capable("other").changed { put("canWriteTitles", true) })
+        }
+        openSettings("new-sessions")
+        settle()
+        text("Session text goes to $address.").assertIsDisplayed()
+        text("$model at $address.").assertExists()
+        tag("default-mode").assertIsDisplayed()
+        tag("title-writer").assertTextContains("Model by API key · $model").performClick()
+        settle()
+        tag("writer-api").assertTextContains(model).assertIsSelected()
+        text("One agent for all sessions").assertIsDisplayed()
+        tag("all-models").assertIsDisplayed()
+    }
+
+    private fun chosenWriter() =
+        FakeMachine.settings(
+            "titleWriter" to
+                buildJsonObject {
+                    put("agent", "other")
+                    put("model", JsonNull)
+                    put("thinkingLevel", JsonNull)
+                }
+        )
+
+    @Test
+    fun anUnknownSavedAgentShowsItsIdAndAProblem() = runTest {
+        connected(chosenWriter()) { agents = catalogue(agentEntry("fake")) }
+        openSettings("new-sessions")
+        settle()
+        tag("title-writer").assertTextContains("other")
+        text("Unknown agent. Choose another writer.").assertExists()
+    }
+
+    @Test
+    fun aSavedAgentWithoutTitleSupportShowsAProblem() = runTest {
+        connected(chosenWriter()) {
+            agents = catalogue(agentEntry("other").changed { put("canWriteTitles", false) })
+        }
+        openSettings("new-sessions")
+        settle()
+        tag("title-writer").assertTextContains("Agent other")
+        text("Agent other cannot write titles.").assertExists()
+    }
+
+    @Test
+    fun aSavedAgentThatCannotRunShowsItsMessage() = runTest {
+        connected(chosenWriter()) {
+            agents =
+                catalogue(
+                    agentEntry("other", "signed-out", "Sign in first.").changed {
+                        put("canWriteTitles", true)
+                    }
+                )
+        }
+        openSettings("new-sessions")
+        settle()
+        tag("title-writer").assertTextContains("Agent other")
+        text("Agent other cannot run: Signed out. Sign in first.").assertExists()
+        text("desktop app").assertDoesNotExist()
+    }
+
+    @Test
+    fun titleAgentProblemsIncludeTheStateAndServerMessage() {
+        fun problem(state: String, capable: Boolean = true): String? {
+            val entry =
+                agentEntry("other", state, "Check the installation.").changed {
+                    put("canWriteTitles", capable)
+                }
+            return titleAgentProblem(SessionMethods.agents.result(catalogue(entry)).single())
+        }
+        assertNull(problem("ready"))
+        assertEquals("Agent other cannot write titles.", problem("ready", false))
+        assertEquals("Unknown agent. Choose another writer.", titleAgentProblem(null))
+        for ((state, words) in
+            mapOf(
+                "missing" to "Not installed",
+                "outdated" to "Needs an update",
+                "signed-out" to "Signed out",
+                "future" to "Unknown",
+            )) {
+            assertEquals("Agent other cannot run: $words. Check the installation.", problem(state))
+        }
+    }
+
+    private fun startsAt(model: JsonObject, level: String) =
+        JsonObject(model + ("defaultThinkingLevel" to JsonPrimitive(level)))
+
+    private fun FakeMachine.preset() = lastChange().getValue("newSessionAgent")
+
+    @Test
+    fun thePresetTakesARealModelAndLevelOrNothing() = runTest {
+        val fake =
+            connected(FakeMachine.settings()) {
+                agents = catalogue(capable("fake", "models"), capable("other", "models"))
+                models["fake"] =
+                    listing(startsAt(model("a", "low", "high", default = true), "high"))
+                models["other"] =
+                    listing(
+                        startsAt(model("o", "low", "max", default = true), "low"),
+                        model("p"),
+                        model("q", "low", "max"),
+                    )
+            }
+        openSettings("new-sessions")
+        settle()
+        tag("preset").assertTextContains("Automatic", substring = true).performClick()
+        settle()
+        tag("preset-automatic").assertIsSelected()
+        tag("short-fake-a").assertIsNotSelected()
+        tag("thinking").assertDoesNotExist()
+        tap("all-models")
+        tag("model-default").assertDoesNotExist()
+        tag("model-id-a").assertIsNotSelected()
+        tap("agent-other")
+        settle()
+        tap("model-id-o")
+        settle()
+        val chosen = fake.preset().jsonObject
+        assertEquals("other", chosen.getValue("agent").jsonPrimitive.content)
+        assertEquals("o", chosen.getValue("model").jsonPrimitive.content)
+        assertEquals("low", chosen.getValue("thinkingLevel").jsonPrimitive.content)
+        tap("preset")
+        settle()
+        tag("preset-automatic").assertIsNotSelected()
+        tag("short-other-o").assertIsSelected()
+        tag("thinking").assertExists()
+        tap("short-other-q")
+        settle()
+        tap("preset")
+        settle()
+        text("Set by the agent").assertExists()
+        tap("short-other-p")
+        settle()
+        assertEquals("p", fake.preset().jsonObject.getValue("model").jsonPrimitive.content)
+        assertNull(fake.preset().jsonObject["thinkingLevel"]?.jsonPrimitive?.contentOrNull)
+        tap("preset")
+        settle()
+        tap("short-other-o")
+        settle()
+        tag("preset").assertTextContains("Agent other · Name o · Think low", substring = true)
+        tap("preset")
+        settle()
+        tap("preset-automatic")
+        settle()
+        assertEquals(JsonNull, fake.preset())
+    }
+
+    @Test
+    fun anOlderServerShowsWhyItsSettingsAreMissing() = runTest {
+        connected()
+        openSettings("worktrees")
+        settle()
+        text("The server on office is too old to change these settings here.").assertExists()
+    }
+
+    @Test
+    fun mergedWorktreesAreRemovedOnceItIsSwitchedOn() = runTest {
+        val fake = connected(FakeMachine.settings())
+        openSettings("worktrees")
+        settle()
+        tag("worktree-sweep").performScrollTo().performClick()
+        settle()
+        assertTrue(fake.lastChange().getValue("worktreeSweep").jsonPrimitive.boolean)
+        tag("worktree-sweep").performScrollTo().performClick()
+        settle()
+        assertFalse(fake.lastChange().getValue("worktreeSweep").jsonPrimitive.boolean)
+    }
+
+    private fun stored(setting: Setting<*>) =
+        app.getSharedPreferences("saved-settings", Context.MODE_PRIVATE)
+            .getString("setting.${setting.name}", null)
+            ?.let { Json.parseToJsonElement(it).jsonObject["value"] }
+
+    @Test
+    fun fetchingBeforeAWorktreeIsKeptOnThePhone() = runTest {
+        val fake = connected(FakeMachine.settings())
+        openSettings("worktrees")
+        settle()
+        assertTrue(app.phone.fetchBeforeWorktree)
+        tag("fetch-before-worktree").performScrollTo().performClick()
+        settle()
+        assertFalse(app.phone.fetchBeforeWorktree)
+        compose.waitUntil(5000) { stored(Settings.fetchFirst) == JsonPrimitive(false) }
+        assertTrue(fake.params("settings.update").isEmpty())
+    }
+
+    @Test
+    fun theThemeIsChosenOnThePhone() = runTest {
+        connected()
+        openSettings("appearance")
+        settle()
+        tag("theme-SYSTEM").assertIsSelected()
+        tap("theme-DARK")
+        settle()
+        tag("theme-DARK").assertIsSelected()
+        compose.waitUntil(5000) { stored(Settings.theme) == JsonPrimitive("dark") }
+    }
+
+    @Test
+    fun aPresetThatIsNotSavedGoesBackToWhatItWas() = runTest {
+        val fake =
+            connected(FakeMachine.settings()) {
+                agents = catalogue(capable("fake", "models"))
+                models["fake"] = fullList
+            }
+        openSettings("new-sessions")
+        settle()
+        tap("preset")
+        settle()
+        fake.failNext("settings.update", "invalid_params", "Preset refused.")
+        tap("short-fake-b")
+        settle()
+        tag("preset").assertTextContains("Automatic", substring = true)
+        text("Preset refused.").assertExists()
+        tap("preset")
+        settle()
+        tag("preset-automatic").assertIsSelected()
+        tag("short-fake-b").assertIsNotSelected()
+    }
+
+    @Test
+    @Config(qualifiers = "w411dp-h960dp")
+    fun foldingKeepsTheSheetOfThePresetOnAllModels() = runTest {
+        connected(FakeMachine.settings()) {
+            agents = catalogue(capable("fake", "models"), capable("other", "models"))
+            models["fake"] = fullList
+            models["other"] = listing(model("o"))
+        }
+        openSettings("new-sessions")
+        settle()
+        tap("preset")
+        settle()
+        tap("all-models")
+        settle()
+        tap("agent-other")
+        settle()
+        for (qualifiers in listOf("w752dp-h835dp", "w411dp-h960dp")) {
+            RuntimeEnvironment.setQualifiers(qualifiers)
+            compose.activityRule.scenario.recreate()
+            settle()
+            awaitTag("all-models-back")
+            tag("agent-other").assertIsSelected()
+        }
+    }
+}

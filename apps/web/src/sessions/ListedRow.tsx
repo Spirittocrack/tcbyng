@@ -1,0 +1,191 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { ChevronRight } from "lucide-react";
+import { memo } from "react";
+import type { SourceMachine } from "./data";
+import { cx } from "../ui/classes";
+import type { Section, Session, SummaryKind } from "./model";
+import type { SessionFacts } from "./session-facts";
+import type { SelectKey } from "./selection";
+import { SessionActions } from "./SessionActions";
+import { RenamingRow, SessionRow } from "./SessionRow";
+
+const firstIndent = 22;
+const levelIndent = 14;
+
+/** How far a row is set in below the sessions above it, in pixels. */
+export const indentOf = (depth: number) =>
+  depth === 0 ? 0 : firstIndent + (depth - 1) * levelIndent;
+
+export type RowList = "sessions" | "earlier" | "snoozed" | "archived";
+
+export interface RowHandlers {
+  focus: (session: Session, element: HTMLElement) => void;
+  blur: (element: HTMLElement, next: EventTarget | null) => void;
+  toggle: (session: Session, open: boolean, next: boolean) => void;
+  pin: (session: Session) => void;
+  snooze: (session: Session, section: Section, until: number) => void;
+  archive: (session: Session, section: Section) => void;
+  open: (session: Session) => void;
+  select: (session: Session, how: SelectKey) => void;
+  contextMenu: (session: Session, section: Section, point: { x: number; y: number }) => void;
+  navigate: (session: Session, key: string) => void;
+  rename: (session: Session, section: Section) => void;
+  menuKey: (session: Session, section: Section, row: HTMLElement) => void;
+  toggleSelected: (session: Session) => void;
+  extendSelection: (session: Session, key: string) => void;
+  selectAll: (list: RowList) => void;
+  clearSelection: () => boolean;
+  saveRename: (session: Session, section: Section, text: string) => void;
+  cancelRename: (session: Session) => void;
+}
+
+/** Calls the methods `latest` holds at the time of each call. */
+export function forwarding<T extends object>(latest: { readonly current: T | null }): T {
+  return new Proxy({} as T, {
+    get:
+      (_, key) =>
+      (...args: unknown[]) =>
+        (latest.current![key as keyof T] as (...args: unknown[]) => unknown)(...args),
+  });
+}
+
+export interface ListedRowProps {
+  list: RowList;
+  session: Session;
+  label: string;
+  depth: number;
+  expandable: boolean;
+  open: boolean;
+  elsewhere: boolean;
+  running: number;
+  below: number;
+  waiting: SummaryKind | undefined;
+  section: Section;
+  project: string;
+  machine: SourceMachine | undefined;
+  facts: SessionFacts | undefined;
+  worktree: Session["worktree"];
+  grouped: boolean;
+  now: number;
+  current: boolean;
+  selected: boolean;
+  tabbable: boolean;
+  renaming: boolean;
+  actions: boolean;
+  busy: boolean;
+  canArchive: boolean;
+  handlers: RowHandlers;
+}
+
+export const ListedRow = memo(function ListedRow({
+  list,
+  session,
+  label,
+  depth,
+  expandable,
+  open,
+  elsewhere,
+  running,
+  below,
+  waiting,
+  section,
+  project,
+  machine,
+  facts,
+  worktree,
+  grouped,
+  now,
+  current,
+  selected,
+  tabbable,
+  renaming,
+  actions,
+  busy,
+  canArchive,
+  handlers,
+}: ListedRowProps) {
+  const toggle = (next: boolean) => handlers.toggle(session, open, next);
+  const common = {
+    machine,
+    grouped,
+    compact: depth > 0,
+    session,
+    project,
+    section,
+    now,
+    current,
+    subagents: expandable ? { open, elsewhere, count: running, total: below, waiting } : undefined,
+  };
+  return (
+    <li
+      style={{ paddingInlineStart: indentOf(depth) }}
+      data-session={session.id}
+      data-card={session.id}
+      className="session-item relative flex min-w-0 items-center"
+      data-row-item=""
+      onFocus={(event) => handlers.focus(session, event.target)}
+      onBlur={(event) => handlers.blur(event.target, event.relatedTarget)}
+    >
+      {Array.from({ length: depth }, (_, level) => (
+        <span
+          key={level}
+          aria-hidden
+          data-family-line
+          style={{ insetInlineStart: `calc(var(--sidebar-pad) + ${indentOf(level) + 6}px)` }}
+          className="absolute -top-0.5 bottom-0 w-px bg-line-strong/60"
+        />
+      ))}
+      {expandable && !renaming && (
+        <button
+          type="button"
+          aria-label={`${open ? "Hide" : "Show"} subagents of ${label}`}
+          aria-expanded={open}
+          onClick={() => toggle(!open)}
+          className="after-session-title absolute top-1.75 z-1 grid size-5 place-items-center rounded-mark text-muted transition-colors outline-offset-[-2px] hover:bg-fill-strong hover:text-primary"
+        >
+          <ChevronRight aria-hidden className={cx("size-3.5", open && "rotate-90")} />
+        </button>
+      )}
+      <SessionActions
+        enabled={actions}
+        active={current}
+        busy={busy}
+        canArchive={canArchive}
+        pinned={session.pinnedAt !== null}
+        pin={() => handlers.pin(session)}
+        puttable={section === "sessions"}
+        snooze={(until) => handlers.snooze(session, section, until)}
+        archive={() => handlers.archive(session, section)}
+      >
+        {renaming ? (
+          <RenamingRow
+            {...common}
+            onSave={(text) => handlers.saveRename(session, section, text)}
+            onCancel={() => handlers.cancelRename(session)}
+          />
+        ) : (
+          <SessionRow
+            {...common}
+            facts={facts}
+            worktree={worktree}
+            selected={selected}
+            tabbable={tabbable}
+            onOpen={() => handlers.open(session)}
+            onSelect={(how) => handlers.select(session, how)}
+            onContextMenu={(point) => handlers.contextMenu(session, section, point)}
+            keys={{
+              ...(expandable && { onExpand: toggle }),
+              onNavigate: (key) => handlers.navigate(session, key),
+              onRename: () => handlers.rename(session, section),
+              onMenuKey: (row) => handlers.menuKey(session, section, row),
+              onToggleSelected: () => handlers.toggleSelected(session),
+              onExtendSelection: (key) => handlers.extendSelection(session, key),
+              onSelectAll: () => handlers.selectAll(list),
+              onClearSelection: () => handlers.clearSelection(),
+            }}
+          />
+        )}
+      </SessionActions>
+    </li>
+  );
+});

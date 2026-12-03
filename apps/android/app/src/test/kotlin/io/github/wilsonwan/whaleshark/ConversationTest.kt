@@ -1,0 +1,804 @@
+package io.github.wilsonwan.whaleshark
+
+import android.content.ClipboardManager
+import android.content.Intent
+import androidx.activity.compose.setContent
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.*
+import androidx.compose.ui.unit.dp
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.*
+import io.github.wilsonwan.whaleshark.theme.WhalesharkTheme
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.test.*
+import kotlinx.serialization.json.*
+import org.junit.Assert.*
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+internal val exampleItems by lazy {
+    val source =
+        checkNotNull(FakeMachine::class.java.getResourceAsStream("/protocol-examples.json"))
+            .bufferedReader()
+            .use { it.readText() }
+    Json.parseToJsonElement(source).jsonObject.getValue("items").jsonArray
+}
+
+internal fun example(seq: Int) =
+    exampleItems.first { it.jsonObject.getValue("seq").jsonPrimitive.int == seq }.jsonObject
+
+@RunWith(RobolectricTestRunner::class)
+@Config(
+    application = ScriptedApp::class,
+    qualifiers = "w400dp-h900dp",
+    shadows = [ConversationClock::class],
+)
+class ConversationTest {
+    @get:Rule val compose = ConversationClock.rule()
+
+    private fun show(content: @Composable () -> Unit) {
+        val activity = compose.activity
+        compose.runOnUiThread {
+            activity.setContent {
+                WhalesharkTheme { Box(Modifier.safeDrawingPadding()) { content() } }
+            }
+        }
+    }
+
+    private val examples by lazy {
+        val rows = exampleItems
+        readTimelineChange(
+                buildJsonObject {
+                    put("session", "s")
+                    put("epoch", "e")
+                    put("previous", 0)
+                    put("seq", 100)
+                    put("items", rows)
+                }
+            )
+            .items
+    }
+
+    private fun tag(name: String) = compose.onNodeWithTag(name)
+
+    private fun text(value: String) = compose.onNodeWithText(value)
+
+    private fun await(matcher: SemanticsMatcher) = compose.awaitNodes(matcher)
+
+    private fun copied() =
+        compose.activity
+            .getSystemService(ClipboardManager::class.java)
+            .primaryClip!!
+            .getItemAt(0)
+            .text
+            .toString()
+
+    private fun render(item: TimelineItem) {
+        show { Shown(item) }
+    }
+
+    /** An item where it shows in full: a step in the list of steps, and a request in its sheet. */
+    @Composable
+    private fun Shown(item: TimelineItem) {
+        val content = item.content
+        when {
+            content.isStep -> StepRecord(item) {}
+            content is ItemContent.Request -> RecordSheet(content) {}
+            else ->
+                ConversationItem(
+                    conversationRows(listOf(item)).single(),
+                    "fake",
+                    remember { MarkdownCache() },
+                )
+        }
+    }
+
+    @Test
+    fun waitsForMarkdownBeyondTenSecondsOfVirtualTime() {
+        val source = MarkdownSource("reply", listOf("reply" to 1L), "**ready**", false)
+        val cache =
+            MarkdownCache(
+                parse = {
+                    delay(11_000)
+                    parseMarkdown(it)
+                }
+            )
+        val start = compose.mainClock.currentTime
+        show { Markdown(source, cache) {} }
+        text("ready").assertDoesNotExist()
+        await(hasText("ready"))
+        assertTrue(compose.mainClock.currentTime - start >= 11_000)
+        text("ready").assertIsDisplayed()
+    }
+
+    @Test
+    fun plainAndCachedRepliesRenderBeforeTheWorkerRunsAndRevisionsNeverShowRawMarkup() = runTest {
+        val cache = MarkdownCache(worker = StandardTestDispatcher(testScheduler))
+        val plain = MarkdownSource("plain", listOf("plain" to 1L), "First.\n\nSecond.", false)
+        var rich by mutableStateOf(MarkdownSource("rich", listOf("rich" to 1L), "**ready**", false))
+        cache.read(rich)
+        var callbacks = 0
+        show {
+            Column {
+                Markdown(plain, cache) { callbacks++ }
+                Markdown(rich, cache) { callbacks++ }
+            }
+        }
+        text("First.").assertIsDisplayed()
+        text("Second.").assertIsDisplayed()
+        text("ready").assertIsDisplayed()
+        compose.runOnIdle {
+            assertEquals(0, callbacks)
+            rich = rich.copy(revisions = listOf("rich" to 2L), text = "**updated**")
+        }
+        text("ready").assertDoesNotExist()
+        text("**updated**").assertDoesNotExist()
+        text("updated").assertDoesNotExist()
+        testScheduler.runCurrent()
+        await(hasText("updated"))
+        compose.runOnIdle { assertEquals(1, callbacks) }
+    }
+
+    @Test
+    fun readingAloudIsOfferedOnceTheAnswerHasItsPlace() = runTest {
+        val cache = MarkdownCache(worker = StandardTestDispatcher(testScheduler))
+        val answer =
+            examples.first().copy(content = ItemContent.Agent("A", null, "**Done**", false))
+        var read = 0
+        show {
+            ConversationItem(
+                conversationRows(listOf(answer)).single(),
+                "fake",
+                cache,
+                speech = remember { Speech(false) { read++ } },
+                lastAnswer = true,
+            )
+        }
+        compose.onNodeWithTag("read-aloud").assertDoesNotExist()
+        testScheduler.runCurrent()
+        await(hasText("Done"))
+        compose.onNodeWithTag("read-aloud").performClick()
+        assertEquals(1, read)
+        compose.onNodeWithTag("copy-answer").performClick()
+        assertEquals("**Done**", copied())
+    }
+
+    @Test
+    fun aCachedStreamStaysVisibleWhileItsNextRevisionIsPending() = runTest {
+        var now = 0L
+        val cache = MarkdownCache(now = { now }, worker = StandardTestDispatcher(testScheduler))
+        var live by
+            mutableStateOf(MarkdownSource("agent", listOf("agent" to 1L), "**first**", true))
+        cache.read(live)
+        show { Markdown(live, cache) {} }
+        text("first").assertIsDisplayed()
+        compose.runOnIdle {
+            now = 1000L
+            live = live.copy(revisions = listOf("agent" to 2L), text = "**second**")
+        }
+        text("first").assertIsDisplayed()
+        testScheduler.runCurrent()
+        await(hasText("second"))
+        text("first").assertDoesNotExist()
+    }
+
+    @Test
+    fun missingNodeNamesTheCondition() {
+        show {}
+        val failure = assertThrows(AssertionError::class.java) { await(hasTestTag("absent")) }
+        assertTrue(failure.message.orEmpty().contains("absent"))
+    }
+
+    @Test
+    fun exportedItemsHaveSpokenNamesAndRecordsShowOutcomes() {
+        val index = mutableIntStateOf(0)
+        val labels =
+            mapOf(
+                1 to "You:",
+                2 to "Thinking",
+                6 to "Ran pnpm test, done",
+                7 to "Stopped yes, 1m 01s",
+                10 to "Read src/folders.ts lines 10–42",
+                13 to "Reading README.md, running",
+                14 to "Searched FolderEntry in src, done, 2 results",
+                16 to "Searched unused, done, No results",
+                18 to "Fetched https://example.com/docs",
+                20 to "lookup_issue Look up issue 36, failed",
+                22 to "noop, stopped",
+                24 to "Edited 5 files",
+                26 to "Edited data/large.json",
+                28 to "Stopped",
+                29 to "Interrupted",
+                31 to UNKNOWN_FAILURE,
+                32 to "Run a command\nWaiting for you",
+                33 to "Run a command\nAllowed: Allow once",
+                35 to "Run a command\nDenied: Deny",
+                37 to "Edit 2 files\nAllowed: Allow for this session",
+                371 to "Install the package zod?\nWaiting for you",
+                372 to "Install the package zod?\nDenied: “Use the validator we already have”",
+                373 to "Run this command?\nWaiting for you",
+                374 to "Read zod.d.ts?\nWaiting for you",
+                375 to "Edit 2 files?\nWaiting for you",
+                376 to "Install the Android tools on office?\nWaiting for you",
+                39 to "Use lookup_issue\nWaiting for you",
+                42 to "Use lookup_issue\nCancelled",
+                52 to "Declined rm -rf build",
+                54 to "Trust /home/ada/code/api?\nWaiting for you",
+                55 to "Trust /home/ada/code/api?\nTrusted",
+                57 to "Trust /home/ada/code/api?\nNot trusted",
+                59 to "Trust /home/ada/code/api?\nCancelled",
+                61 to "Message from fake",
+                63 to "Compacting the conversation",
+                65 to "Compacted the conversation, 152,300 → 18,400 tokens",
+                67 to "Compacted the conversation automatically",
+                69 to "Compaction failed automatically",
+                71 to "Compaction cancelled",
+                75 to "Visual: Build results",
+                77 to "Build of Pantry",
+                78 to "The usage limit that stopped the agent has ended.",
+                79 to "Message from fake",
+                781 to "Failed\nYou are not signed in to Pi.",
+                782 to "Failed\nCodex cannot run in a folder that is not trusted yet.",
+                783 to "The agent was stopped, most likely because office ran out of memory.",
+                786 to
+                    "Pairing a phone. Take it: the phone is found without an address. " +
+                        "Video, 21 seconds",
+                787 to "The empty list. Take it. Before and after",
+                788 to "The settings page. Take the second one. Prototype",
+                789 to "The new icon · Not kept any more. Ask the agent to show it again.",
+                80 to "You: Continue where you stopped.",
+                81 to "Subagent: general-purpose, Lamp, Running",
+                82 to "Subagent: Check the build",
+                83 to "Subagent: Check the build, Failed",
+                84 to "Subagent: Check the build, Stopped",
+                841 to "Message from fake",
+                85 to "Switched from Claude Code to Codex",
+                90 to "Package registry token\nWaiting for you",
+                91 to "Package registry token\nProvided",
+                93 to "Deploy key passphrase\nDeclined",
+                95 to "Deploy key passphrase\nCancelled",
+            )
+        val agents = mapOf(3 to "I will add a test.", 5 to "Running")
+        val questions =
+            mapOf(
+                44 to "Waiting for you",
+                45 to "Unit\nEnd to end\nAlso the smoke check",
+                47 to "Dismissed",
+                49 to "Cancelled",
+            )
+        show { key(index.intValue) { Shown(examples[index.intValue]) } }
+        for ((i, item) in examples.withIndex()) {
+            compose.runOnIdle { index.intValue = i }
+            val id = item.seq.toInt()
+            if (item.content is ItemContent.Agent) {
+                await(hasText(agents.getValue(id), substring = true))
+                continue
+            }
+            val question = questions[id]
+            val expected =
+                when {
+                    (item.content as? ItemContent.User)?.from != null -> "From another session: "
+                    question == null -> labels.getValue(id)
+                    else -> "The agent asked"
+                }
+            val node =
+                compose
+                    .onNodeWithContentDescription(expected, substring = true)
+                    .fetchSemanticsNode()
+            val name = node.config[SemanticsProperties.ContentDescription].first()
+            assertTrue(name, name.startsWith(expected))
+            if (question != null) {
+                assertTrue(name.contains("Which test runner"))
+                assertTrue(name.endsWith(question))
+                if (id == 45) assertTrue(name.contains("Vitest"))
+            }
+            if (id == 61) await(hasText("The build finished with 2 warnings."))
+        }
+    }
+
+    @Test
+    fun emptyRowsOnlyOfferADisclosureWhenDetailsArrive() {
+        val item = examples.first()
+        var body by mutableStateOf<ItemContent>(ItemContent.Thinking("", true))
+        show {
+            StepRecord(item.copy(content = body)) {}
+        }
+        fun plain(label: String) {
+            compose
+                .onNodeWithContentDescription(label, substring = true)
+                .assertHasNoClickAction()
+                .assert(SemanticsMatcher.keyNotDefined(SemanticsProperties.StateDescription))
+            tag("disclosure").assertDoesNotExist()
+        }
+        plain("Thinking…")
+        compose.runOnIdle { body = ItemContent.Thinking("Working it out", true) }
+        tag("disclosure").assert(hasStateDescription("Collapsed")).performClick()
+        text("Working it out").assertIsDisplayed()
+        tag("disclosure").performClick()
+
+        fun tool(cut: Boolean) =
+            ItemContent.ToolRun(
+                Tool.Other("lookup", null, "", ToolOutput(null, cut)),
+                ToolStatus.DONE,
+                null,
+            )
+        compose.runOnIdle { body = tool(false) }
+        plain("lookup")
+        compose.runOnIdle { body = tool(true) }
+        tag("disclosure").performClick()
+        text("Output cut by the server").assertIsDisplayed()
+    }
+
+    @Test
+    fun openingAndClosingCommitLayoutAndSemanticsInOneFrame() {
+        val item = examples.first().copy(content = ItemContent.Thinking("Details", false))
+        render(item)
+        val row = tag("item-${item.id}")
+        val trigger = tag("disclosure")
+        val before = row.getUnclippedBoundsInRoot()
+        compose.mainClock.autoAdvance = false
+        try {
+            trigger.performClick()
+            compose.mainClock.advanceTimeByFrame()
+            trigger.assert(hasStateDescription("Expanded"))
+            val opened = row.getUnclippedBoundsInRoot()
+            assertEquals(before.top, opened.top)
+            assertTrue(opened.bottom > before.bottom)
+            compose.mainClock.advanceTimeBy(250)
+            assertEquals(opened, row.getUnclippedBoundsInRoot())
+            trigger.performClick()
+            compose.mainClock.advanceTimeByFrame()
+            trigger.assert(hasStateDescription("Collapsed"))
+            text("Details").assertDoesNotExist()
+            assertEquals(before, row.getUnclippedBoundsInRoot())
+        } finally {
+            compose.mainClock.autoAdvance = true
+        }
+    }
+
+    @Test
+    fun disclosuresUseTheRecordAndToolPayload() {
+        val details =
+            mapOf(
+                2 to "The browser lists folders.",
+                6 to "✓ 12 tests passed",
+                7 to "Output cut by the server",
+                10 to "src/folders.ts lines 10–42",
+                14 to "src/folders.ts:30\nsrc/client.ts:12",
+                18 to "# Docs",
+                20 to "{\"state\":\"open\"}",
+                24 to "Binary file",
+                26 to "24999 lines not shown",
+                32 to "pnpm test",
+                37 to "Binary file",
+                39 to "36",
+                69 to "The agent could not summarise the conversation",
+            )
+        val current = mutableStateOf(examples.first())
+        show {
+            key(current.value.id) {
+                Shown(current.value)
+            }
+        }
+        fun opened() = (current.value.content as? ItemContent.ToolRun)?.startsOpen == true
+        for ((seq, detail) in details) {
+            compose.runOnIdle { current.value = examples.first { it.seq == seq.toLong() } }
+            val asked = current.value.content is ItemContent.Request
+            if (!asked && !opened()) tag("disclosure").performClick()
+            await(hasText(detail))
+            if (seq == 24) {
+                text("+export const answer = 42;").assertExists()
+                text("-old();").assertExists()
+                text(" function list() {").assertExists()
+                for (heading in
+                    listOf(
+                        "Added src/new.ts",
+                        "Modified src/folders.ts",
+                        "Deleted src/old.ts",
+                        "Renamed src/before.ts → src/after.ts",
+                    )) text(heading).assertExists()
+                for (name in
+                    listOf(
+                        "added export const answer = 42;",
+                        "removed old();",
+                        "unchanged function list() {",
+                    )) compose.onNodeWithContentDescription(name).assertExists()
+            }
+            if (seq == 26) text("2 more files not shown").assertExists()
+            if (seq == 20) text("{\"number\":36}").assertExists()
+            if (!asked) {
+                tag("disclosure").performClick()
+                text(detail).assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun aLongMessageOfThePersonIsCutUntilShowAllAndCopiesOriginalText() {
+        val value = (1..13).joinToString("\n") + hiddenCharacters.joinToString("")
+        render(examples.first().copy(content = ItemContent.User(value)))
+        fun lineCount(): Int {
+            val results = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            text(value).performSemanticsAction(SemanticsActions.GetTextLayoutResult) {
+                assertTrue(it(results))
+            }
+            return results.single().lineCount
+        }
+        assertEquals(8, lineCount())
+        assertTrue(
+            text(value).fetchSemanticsNode().boundsInRoot.height <=
+                with(compose.density) { 220.dp.toPx() }
+        )
+        text("Show all").performClick()
+        text("Show all").assertDoesNotExist()
+        assertEquals(13, lineCount())
+        text(value).performTouchInput { longClick() }
+        text("Copy").performClick()
+        assertEquals(value, copied())
+    }
+
+    @Test
+    fun codeAndLinksUseTheOriginalSourceAndRequireConfirmation() {
+        val url = "https://example.org/a" + hiddenCharacters.joinToString("") + "b"
+        val source = "Body of the message.\n\n[visit]($url)\n\n```kotlin\n  a  \n\tb\n```"
+        render(examples.first().copy(content = ItemContent.Agent("Agent", null, source, false)))
+        await(hasText("kotlin"))
+        compose.onNodeWithContentDescription("Copy code").performClick()
+        assertEquals("  a  \n\tb", copied())
+        val activity = shadowOf(compose.activity)
+        fun link() {
+            text("visit").performTouchInput { click() }
+            text(revealHidden(url).text).assertExists()
+            assertNull(activity.nextStartedActivity)
+        }
+        link()
+        text("Cancel").performClick()
+        link()
+        text("Open").performClick()
+        val intent = activity.nextStartedActivity
+        assertEquals(Intent.ACTION_VIEW, intent.action)
+        assertEquals(url, intent.dataString)
+    }
+
+    @Test
+    fun wholeDiffStartsAfterTwoHundredInlineLinesAcrossFiles() {
+        fun file(n: Int) =
+            FileChange(
+                ChangeKind.ADDED,
+                "file$n",
+                null,
+                false,
+                listOf(Hunk(1, 1, (1..101).map { DiffLine(LineKind.ADDED, "$n-$it") })),
+                0,
+            )
+        show {
+            androidx.compose.foundation.layout.Column(
+                Modifier.verticalScroll(rememberScrollState())
+            ) {
+                ConversationDiff(Tool.Edit(listOf(file(1), file(2)), 0))
+            }
+        }
+        compose.onNodeWithContentDescription("added 2-99").assertExists()
+        compose.onNodeWithContentDescription("added 2-100").assertDoesNotExist()
+        text("Show the whole diff").performScrollTo().performClick()
+        tag("full-diff").performScrollToNode(hasContentDescription("added 2-101"))
+        compose.onNodeWithContentDescription("added 2-101").assertIsDisplayed()
+    }
+
+    @Test
+    fun hiddenCharactersAreMarkedOnlyInToolAndApprovalFieldsAndCopyKeepsTheOriginal() {
+        val hidden = hiddenCharacters.joinToString("")
+        val spoken = hiddenCharacters.joinToString("") { "hidden character U+%04X".format(it.code) }
+        val output = ToolOutput("output$hidden", false)
+        val change =
+            FileChange(
+                ChangeKind.RENAMED,
+                "new$hidden",
+                "old$hidden",
+                false,
+                listOf(Hunk(1, 1, listOf(DiffLine(LineKind.REMOVED, "line$hidden")))),
+                0,
+            )
+        fun run(tool: Tool) = ItemContent.ToolRun(tool, ToolStatus.DONE, 1)
+        fun request(details: RequestDetails) =
+            ItemContent.Request("r", details, RequestOutcome.OPEN, null, null, null)
+        fun approval(subject: ApprovalSubject) =
+            request(RequestDetails.Approval("Allow?", null, subject, emptyList()))
+        val edit = Tool.Edit(listOf(change), 0)
+        val cases =
+            listOf(
+                run(Tool.Command("cmd$hidden", output, 5)) to "cmd",
+                run(Tool.Read("read$hidden", null)) to "read",
+                run(Tool.Search("query$hidden", "path$hidden", null, output)) to "query",
+                run(Tool.Fetch("url$hidden", output)) to "url",
+                run(Tool.Other("name$hidden", null, "input$hidden", output)) to "name",
+                run(edit) to "old",
+                approval(ApprovalSubject.Command("cmd$hidden")) to "cmd",
+                approval(ApprovalSubject.ToolCall("name$hidden", "input$hidden")) to "name",
+                approval(edit) to "old",
+                request(RequestDetails.Trust("folder$hidden", null)) to "folder",
+            )
+        val index = mutableIntStateOf(0)
+        val base = examples.first()
+        show {
+            key(index.intValue) {
+                Shown(base.copy(content = cases[index.intValue].first))
+            }
+        }
+        for ((i, pair) in cases.withIndex()) {
+            compose.runOnIdle { index.intValue = i }
+            val (content, field) = pair
+            val trust = field == "folder"
+            if (content is ItemContent.ToolRun || trust) {
+                compose
+                    .onNodeWithContentDescription("$field$spoken", substring = true)
+                    .assertExists()
+            }
+            if (content is ItemContent.ToolRun && !content.startsOpen)
+                tag("disclosure").performClick()
+            assertTrue(
+                compose
+                    .onAllNodesWithText("$field$spoken", substring = true, useUnmergedTree = true)
+                    .fetchSemanticsNodes()
+                    .isNotEmpty()
+            )
+            when (field) {
+                "query" ->
+                    compose
+                        .onNodeWithContentDescription("path$spoken", substring = true)
+                        .assertExists()
+                "name" -> text("input$spoken").assertExists()
+                "old" -> {
+                    compose.onNodeWithContentDescription("removed line$spoken").assertExists()
+                    compose
+                        .onAllNodesWithText("Renamed old$spoken → new$spoken")
+                        .assertCountEquals(if (content is ItemContent.ToolRun) 2 else 1)
+                }
+                "cmd" ->
+                    if (content is ItemContent.ToolRun) {
+                        await(hasText("output$spoken"))
+                        text("Exit 5").assertExists()
+                        compose
+                            .onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.OnLongClick))
+                            .performSemanticsAction(SemanticsActions.OnLongClick)
+                        text("Copy").performClick()
+                        assertEquals("output$hidden", copied())
+                    }
+            }
+        }
+    }
+
+    @Test
+    fun wideTableScrollsWithoutMakingTheMessageScrollSideways() {
+        val header = (1..30).joinToString("|") { "col$it" }
+        val body = "$header\n" + List(30) { "---" }.joinToString("|") + "\n$header"
+        render(examples.first().copy(content = ItemContent.Agent("A", null, body, false)))
+        await(hasTestTag("markdown-table"))
+        val axis =
+            tag("markdown-table")
+                .fetchSemanticsNode()
+                .config[SemanticsProperties.HorizontalScrollAxisRange]
+        assertTrue(axis.maxValue() > 0)
+        compose
+            .onAllNodesWithText("col30", substring = true)[0]
+            .performScrollTo()
+            .assertIsDisplayed()
+    }
+
+    @Test
+    fun oneMegabyteLineStartsAtTheLeftAndScrollsToTheEnd() {
+        val output = "begin" + "x".repeat(1024 * 1024 - 256) + "end"
+        val tool = Tool.Command("test", ToolOutput(output, false), 0)
+        render(examples.first().copy(content = ItemContent.ToolRun(tool, ToolStatus.DONE, 1)))
+        tag("disclosure").performClick()
+        await(hasTestTag("wide-line"))
+        val first = compose.onNodeWithText("begin", substring = true)
+        first.assertIsDisplayed()
+        assertTrue(
+            first.getUnclippedBoundsInRoot().right >
+                tag("wide-line").getUnclippedBoundsInRoot().right
+        )
+        tag("wide-line").performScrollToIndex(lineChunks(output).lastIndex)
+        compose.onNodeWithText("end", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun plainMessagesAndQuestionsKeepTheOriginalCharacters() {
+        val value = "before" + hiddenCharacters.joinToString("") + "after"
+        val question =
+            RequestDetails.Questions(listOf(Question(value, null, emptyList(), false, true)))
+        val parts =
+            listOf(
+                ItemContent.User(value),
+                ItemContent.Agent("A", null, value, false),
+                ItemContent.Notice(value),
+                ItemContent.Request("r", question, RequestOutcome.OPEN, null, null, null),
+            )
+        val rows = parts.mapIndexed { i, c ->
+            conversationRows(listOf(examples.first().copy(id = "$i", content = c))).single()
+        }
+        show {
+            Column {
+                val cache = remember { MarkdownCache() }
+                for (row in rows) ConversationItem(row, "fake", cache)
+            }
+        }
+        compose.awaitNodes(hasText(value, substring = true), count = 4)
+        compose.onNodeWithText("hidden character", substring = true).assertDoesNotExist()
+    }
+
+    @Test
+    fun drawsANearMegabyteParagraphInBoundedPieces() {
+        val length = mutableIntStateOf(8192)
+        val item = examples.first()
+        show {
+            key(length.intValue) {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    val body = "start" + "x".repeat(length.intValue) + "end"
+                    val agent = ItemContent.Agent("A", null, body, false)
+                    val row = conversationRows(listOf(item.copy(content = agent))).single()
+                    ConversationItem(row, "fake", remember { MarkdownCache() })
+                }
+            }
+        }
+        fun checkPieces() {
+            await(hasText("start", substring = true))
+            val first = compose.onNodeWithText("start", substring = true)
+            val last = compose.onNodeWithText("end", substring = true)
+            first.assertIsDisplayed()
+            assertTrue(
+                first.fetchSemanticsNode().config[SemanticsProperties.Text].single().length <= 2048
+            )
+            last.performScrollTo().assertIsDisplayed()
+        }
+        checkPieces()
+        compose.runOnIdle { length.intValue = 1024 * 1024 - 256 }
+        checkPieces()
+    }
+
+    @Test
+    fun displaysDeepQuotesAndListsAsTextAfterEightLevels() {
+        val source = mutableStateOf("> ".repeat(9) + "end")
+        val base = examples.first()
+        show {
+            key(source.value) {
+                val item = base.copy(content = ItemContent.Agent("A", null, source.value, false))
+                ConversationItem(
+                    conversationRows(listOf(item)).single(),
+                    "fake",
+                    remember { MarkdownCache() },
+                )
+            }
+        }
+        await(hasText("> end"))
+        for (depth in listOf(250, 3000)) for (prefix in listOf("> ", "- ")) {
+            val body = prefix.repeat(depth) + "end"
+            compose.runOnIdle { source.value = body }
+            await(hasText(prefix.repeat(16), substring = true) and hasText("end", substring = true))
+        }
+    }
+
+    @Test
+    fun opensUppercaseAndMixedCaseLinksExactlyAsWritten() {
+        val url = "HTTPS://example.org/Page"
+        val mixed = "HTTPs://example.org/Other"
+        render(
+            examples
+                .first()
+                .copy(
+                    content =
+                        ItemContent.Agent("A", null, "[first]($url)\n\n[second]($mixed)", false)
+                )
+        )
+        await(hasText("first"))
+        for ((label, address) in listOf("first" to url, "second" to mixed)) {
+            text(label).performTouchInput { click() }
+            text(address).assertExists()
+            text("Open").performClick()
+            assertEquals(address, shadowOf(compose.activity).nextStartedActivity.dataString)
+        }
+    }
+
+    @Test
+    fun showsAndOpensTheOriginalReferenceAddress() {
+        val url = "https://example.org/a\u202eb"
+        val source = "[visit][r]\n\n[r]: <$url> \"title\""
+        render(examples.first().copy(content = ItemContent.Agent("A", null, source, false)))
+        await(hasText("visit"))
+        text("visit").performTouchInput { click() }
+        text(revealHidden(url).text).assertExists()
+        text("Open").performClick()
+        assertEquals(url, shadowOf(compose.activity).nextStartedActivity.dataString)
+    }
+
+    @Test
+    fun drawsAndCopiesOnlyCodeInsideQuotesAndLists() {
+        val hidden = hiddenCharacters.joinToString("")
+        val source =
+            "> ~~~\n> x()\n>\n>   y()\n> ~~~\n\n- ~~~\n  f()\n    g()\n  ~~~\n\n~~~\n$hidden\n~~~"
+        render(examples.first().copy(content = ItemContent.Agent("A", null, source, false)))
+        await(hasContentDescription("Copy code"))
+        text(hidden).assertExists()
+        for ((index, value) in listOf("x()\n\n  y()", "f()\n  g()", hidden).withIndex()) {
+            text(value).assertExists()
+            compose.onAllNodesWithContentDescription("Copy code")[index].performClick()
+            assertEquals(value, copied())
+        }
+    }
+
+    @Test
+    fun wideDiffLinesStayOnOneRowInlineAndInTheWholeDiff() {
+        val body = "begin" + "a".repeat(64000) + "end"
+        val lines =
+            listOf(DiffLine(LineKind.ADDED, body)) +
+                List(200) { DiffLine(LineKind.CONTEXT, "context") }
+        val file = FileChange(ChangeKind.ADDED, "path", null, false, listOf(Hunk(1, 1, lines)), 0)
+        show {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                ConversationDiff(Tool.Edit(listOf(file), 0))
+            }
+        }
+        fun checkLine(inDialog: Boolean) {
+            val scope =
+                if (inDialog) hasAnyAncestor(hasTestTag("full-diff"))
+                else hasAnyAncestor(hasScrollAction())
+            val first =
+                compose.onNode(
+                    hasText("+begin", substring = true) and scope,
+                    useUnmergedTree = true,
+                )
+            val last =
+                compose.onNode(hasText("end", substring = true) and scope, useUnmergedTree = true)
+            val layouts = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+            first.performSemanticsAction(SemanticsActions.GetTextLayoutResult) {
+                assertTrue(it(layouts))
+            }
+            assertEquals(1, layouts.single().lineCount)
+            assertEquals(first.getUnclippedBoundsInRoot().top, last.getUnclippedBoundsInRoot().top)
+            assertTrue(
+                last.getUnclippedBoundsInRoot().left > first.getUnclippedBoundsInRoot().right
+            )
+            if (inDialog) {
+                val scroll =
+                    compose.onNode(
+                        hasAnyDescendant(hasTestTag("full-diff")) and
+                            SemanticsMatcher.keyIsDefined(
+                                SemanticsProperties.HorizontalScrollAxisRange
+                            )
+                    )
+                val range =
+                    scroll
+                        .fetchSemanticsNode()
+                        .config[SemanticsProperties.HorizontalScrollAxisRange]
+                scroll.performSemanticsAction(SemanticsActions.ScrollBy) {
+                    assertTrue(it(range.maxValue(), 0f))
+                }
+            } else last.performScrollTo()
+            last.assertIsDisplayed()
+            compose.onNode(hasContentDescription("added $body") and scope).assertExists()
+        }
+        checkLine(false)
+        text("Show the whole diff").performScrollTo().performClick()
+        checkLine(true)
+    }
+
+    @Test
+    fun showsResultsBesideARunningSearch() {
+        val search = Tool.Search("abc", null, 3, ToolOutput(null, false))
+        render(
+            examples.first().copy(content = ItemContent.ToolRun(search, ToolStatus.RUNNING, null))
+        )
+        text("3 results").assertIsDisplayed()
+        compose.onNodeWithContentDescription("Searching abc, running, 3 results").assertExists()
+    }
+}

@@ -1,0 +1,181 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { startsTurn, type TimelineItem, type ToolCall, type UserMessage } from "./model";
+import type { EditCall } from "./EditCards";
+import type { ModelList } from "../new-session/models";
+
+export const modes = ["Minimal", "Balanced", "Full"] as const;
+export type Mode = (typeof modes)[number];
+export type FileCall = ToolCall & { tool: Extract<ToolCall["tool"], { kind: "read" | "edit" }> };
+export type ReaderRow =
+  | {
+      kind: "entry";
+      item: TimelineItem;
+      tight: boolean;
+      divider?: string;
+      /** Whether it is the last part of an answer. */
+      closing?: boolean;
+    }
+  | { kind: "files"; calls: FileCall[]; tight: boolean }
+  | { kind: "changes"; edits: EditCall[] };
+export type RequestRow = { kind: "request"; seq: number; item?: TimelineItem };
+
+/** What a model and a thinking level are called, when the agent's list of models is known. */
+export interface TurnNames {
+  model(id: string): string | undefined;
+  level(model: string | null, level: string | null): string | undefined;
+}
+
+const noNames: TurnNames = { model: () => undefined, level: () => undefined };
+
+/** The names in a listed set of models. A level not chosen is the model's default level. */
+export function turnNames(list: ModelList): TurnNames {
+  const find = (id: string | null) =>
+    list.status === "listed" ? list.models.find((model) => model.id === id) : undefined;
+  return {
+    model: (id) => find(id)?.name,
+    level(id, level) {
+      const model = find(id);
+      const chosen = level ?? model?.defaultLevel;
+      return model?.levels.find((entry) => entry.id === chosen)?.name;
+    },
+  };
+}
+
+function divider(before: UserMessage["turn"], after: UserMessage["turn"], names: TurnNames) {
+  if (!before || !after || (before.model === after.model && before.effort === after.effort)) return;
+  const effort = after.effort;
+  return [
+    after.model === null ? "Default model" : (names.model(after.model) ?? after.model),
+    names.level(after.model, effort) ??
+      (effort ? effort.charAt(0).toUpperCase() + effort.slice(1) : "Default effort"),
+  ].join(" · ");
+}
+
+/** The last message of the agent before each message to it. A turn that still runs has none. */
+function closingAnswers(items: readonly TimelineItem[], active: boolean) {
+  const closing = new Set<TimelineItem>();
+  let answer: TimelineItem | undefined;
+  for (const item of items) {
+    if (item.kind === "agent") answer = item;
+    if (item.kind !== "user") continue;
+    if (answer) closing.add(answer);
+    answer = undefined;
+  }
+  if (answer && !active) closing.add(answer);
+  return closing;
+}
+
+export function readerRows(
+  items: readonly TimelineItem[],
+  mode: Mode,
+  active: boolean,
+  names: TurnNames = noNames,
+) {
+  const rows: ReaderRow[] = [];
+  const closing = closingAnswers(items, active);
+  let previous: UserMessage["turn"];
+  let lastModel: string | null = null;
+  let tight = false;
+  let edits: EditCall[] = [];
+  let lastAnswer: TimelineItem | undefined;
+  const finalAnswers = new Set<TimelineItem>();
+  for (const item of items) {
+    if (startsTurn(item) || item.kind === "turn-end" || item.kind === "agent-switch") {
+      if (lastAnswer) finalAnswers.add(lastAnswer);
+      lastAnswer = undefined;
+    }
+    if (item.kind === "agent") lastAnswer = item;
+    if (item.kind === "tool" || item.kind === "thinking") lastAnswer = undefined;
+  }
+  if (lastAnswer && !active) finalAnswers.add(lastAnswer);
+  function finish() {
+    if (edits.length) rows.push({ kind: "changes", edits });
+    edits = [];
+    tight = false;
+  }
+  for (const item of items) {
+    let label: string | undefined;
+    if (startsTurn(item) || item.kind === "agent-switch") {
+      finish();
+      if (item.kind === "user") {
+        label = divider(previous, item.turn, names);
+        previous = item.turn;
+      } else if (item.kind === "agent-switch") {
+        previous = undefined;
+        lastModel = null;
+      }
+    }
+    if (item.kind === "agent") {
+      if (mode === "Minimal" && !finalAnswers.has(item)) continue;
+      if (!previous && lastModel && item.model && lastModel !== item.model) label = item.model;
+      if (item.model) lastModel = item.model;
+    }
+    if (mode === "Minimal" && (item.kind === "thinking" || item.kind === "tool")) continue;
+    if (item.kind === "tool" && (item.tool.kind === "edit" || item.tool.kind === "read")) {
+      if (item.tool.kind === "edit" && item.status === "done") edits.push(item as EditCall);
+      const last = rows.at(-1);
+      if (
+        last?.kind === "files" &&
+        last.calls[0]?.tool.kind === item.tool.kind &&
+        last.calls[0].status === item.status
+      ) {
+        last.calls.push(item as FileCall);
+      } else rows.push({ kind: "files", calls: [item as FileCall], tight });
+      tight = true;
+      continue;
+    }
+    const line =
+      item.kind === "tool" ||
+      item.kind === "thinking" ||
+      item.kind === "request" ||
+      item.kind === "subagent" ||
+      item.kind === "compaction";
+    rows.push({
+      kind: "entry",
+      item,
+      tight: tight && line,
+      divider: label,
+      ...(closing.has(item) && { closing: true }),
+    });
+    tight = line;
+    if (item.kind === "turn-end") finish();
+  }
+  if (!active) finish();
+  return rows;
+}
+
+function placeOf(row: ReaderRow) {
+  if (row.kind === "entry") return row.item.seq;
+  return row.kind === "files" ? row.calls[0]!.seq : row.edits.at(-1)!.seq;
+}
+
+/**
+  The rows with the open request placed at `seq` as a row of its own, in place of its line. It has
+  its place also while the conversation does not hold its item.
+*/
+export function withRequest(
+  rows: readonly ReaderRow[],
+  seq: number | undefined,
+): Array<ReaderRow | RequestRow> {
+  if (seq === undefined) return [...rows];
+  const at = rows.findIndex((row) => row.kind === "entry" && row.item.seq === seq);
+  const held = rows[at];
+  const next = held ? at : rows.findIndex((row) => placeOf(row) > seq);
+  const start = next === -1 ? rows.length : next;
+  const [after, ...rest] = rows.slice(held ? start + 1 : start);
+  return [
+    ...rows.slice(0, start),
+    { kind: "request", seq, ...(held?.kind === "entry" && { item: held.item }) },
+    ...(after ? [after.kind === "changes" ? after : { ...after, tight: false }] : []),
+    ...rest,
+  ];
+}
+
+export function checkName(command: string) {
+  const match =
+    /^(?:(?:pnpm|npm|yarn|bun|npx)\s+(?:(?:run|exec)\s+)?)?(test(?::[\w-]+)?|vitest|jest|pytest|vp test|lint|eslint|oxlint|vp lint)(?:\s|$)/.exec(
+      command.trim(),
+    );
+  if (!match || /[;&|\n]/.test(command) || /^test(?:\s|$)/.test(command.trim())) return;
+  return match[1]!.includes("lint") ? "Lint" : "Test";
+}

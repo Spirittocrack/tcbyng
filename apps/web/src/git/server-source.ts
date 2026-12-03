@@ -1,0 +1,157 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { errorCode, type Params, type Result } from "@whaleshark/protocol";
+import type { DesktopServer, ServerState } from "../desktop/server";
+import { appFailures, failed, ok, type Outcome } from "../sessions";
+import type {
+  CommitResult,
+  DiffRequest,
+  BaseFiles,
+  GitDiff,
+  GitSource,
+  GitStatus,
+  PathsChange,
+  PullRequestReading,
+  PullResult,
+  PushResult,
+  WriteResult,
+} from "./source";
+
+export const oldForPullRequests = "The server is too old to publish pull requests.";
+export const noGitSupport = "The server is too old to work with Git.";
+
+/**
+  How long the app waits for each Git write: the server's own time limit for it, from its Git
+  section in the protocol README, and 15 seconds for the status it reads after the write.
+*/
+export const gitWriteTimeoutsMs = {
+  stage: 75_000,
+  commit: 315_000,
+  remote: 135_000,
+} as const;
+
+export interface GitServerSource extends GitSource {
+  close: () => void;
+}
+
+type GitMethod =
+  | "forge.account"
+  | "pullRequests.get"
+  | "pullRequests.refresh"
+  | "pullRequests.generate"
+  | "pullRequests.publish"
+  | "git.status"
+  | "git.diff"
+  | "git.baseFiles"
+  | "git.stage"
+  | "git.unstage"
+  | "git.commit"
+  | "git.writeMessage"
+  | "git.startBranch"
+  | "git.fetch"
+  | "git.pull"
+  | "git.push";
+
+export function createGitServerSource(server: DesktopServer): GitServerSource {
+  let machine = "";
+  let connection: number | null = null;
+  let stateSeen = false;
+  let several = false;
+  const listeners = new Set<() => void>();
+
+  function applyState(state: ServerState) {
+    const next = state.state === "connected" ? state.connection : null;
+    several = state.state === "connected" && state.features.includes("session-links");
+    if (next === connection && machine === state.machine) return;
+    machine = state.machine ?? "";
+    connection = next;
+    for (const listener of listeners) listener();
+  }
+
+  const stopStates = server.onStateChange((state) => {
+    stateSeen = true;
+    applyState(state);
+  });
+  void server.getState().then((first) => {
+    if (!stateSeen) applyState(first);
+  });
+
+  async function call<M extends GitMethod>(
+    method: M,
+    params: Params<M>,
+    timeoutMs?: number,
+  ): Promise<Outcome<Result<M>>> {
+    const outcome = await server.request(
+      method,
+      params,
+      timeoutMs === undefined ? undefined : { timeoutMs },
+    );
+    if (outcome.outcome === "result") return ok(outcome.result);
+    if (outcome.outcome === "error") {
+      const unsupported =
+        method === "pullRequests.generate"
+          ? "This server cannot suggest pull request text yet."
+          : method.startsWith("git.")
+            ? noGitSupport
+            : oldForPullRequests;
+      const message = outcome.code === errorCode.unknownMethod ? unsupported : outcome.message;
+      return failed(message, outcome.code);
+    }
+    return failed(appFailures[outcome.reason]);
+  }
+
+  const reading = (outcome: Outcome<Result<"pullRequests.get">>): Outcome<PullRequestReading> =>
+    outcome.ok && several ? ok({ ...outcome.value, several }) : outcome;
+
+  const writeParams = (session: string, change: PathsChange) =>
+    "paths" in change
+      ? { target: { session }, paths: [...change.paths] }
+      : { target: { session }, all: true as const };
+
+  return {
+    sample: false,
+    machine: () => machine,
+    account: (refresh) =>
+      call("forge.account", { forge: "github", ...(refresh ? { refresh: true } : {}) }),
+    getPullRequest: async (session) => reading(await call("pullRequests.get", { session })),
+    refreshPullRequest: async (session, force) =>
+      reading(await call("pullRequests.refresh", { session, ...(force ? { force: true } : {}) })),
+    generate: (session, comparison) =>
+      call("pullRequests.generate", { ...comparison, session }, 135_000),
+    publish: (session, fields) => call("pullRequests.publish", { ...fields, session }, 600_000),
+    connection: () => connection,
+    subscribeConnection: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    status: (session): Promise<Outcome<GitStatus>> => call("git.status", { target: { session } }),
+    diff: (session, request: DiffRequest): Promise<Outcome<GitDiff>> =>
+      call("git.diff", {
+        target: { session },
+        path: request.path,
+        ...(request.oldPath === undefined ? {} : { oldPath: request.oldPath }),
+        side: request.side,
+        ...(request.ignoreWhitespace ? { ignoreWhitespace: true } : {}),
+        ...(request.more === undefined ? {} : { more: [...request.more] }),
+      }),
+    baseFiles: (session): Promise<Outcome<BaseFiles>> =>
+      call("git.baseFiles", { target: { session } }),
+    stage: (session, change): Promise<Outcome<WriteResult>> =>
+      call("git.stage", writeParams(session, change), gitWriteTimeoutsMs.stage),
+    unstage: (session, change): Promise<Outcome<WriteResult>> =>
+      call("git.unstage", writeParams(session, change), gitWriteTimeoutsMs.stage),
+    writeMessage: (session, staged) => call("git.writeMessage", { session, staged }, 135_000),
+    startBranch: (session, hint) =>
+      call("git.startBranch", { target: { session }, hint }, gitWriteTimeoutsMs.stage),
+    commit: (session, message): Promise<Outcome<CommitResult>> =>
+      call("git.commit", { target: { session }, message }, gitWriteTimeoutsMs.commit),
+    fetch: (session): Promise<Outcome<WriteResult>> =>
+      call("git.fetch", { target: { session } }, gitWriteTimeoutsMs.remote),
+    pull: (session): Promise<Outcome<PullResult>> =>
+      call("git.pull", { target: { session } }, gitWriteTimeoutsMs.remote),
+    push: (session): Promise<Outcome<PushResult>> =>
+      call("git.push", { target: { session } }, gitWriteTimeoutsMs.remote),
+    close: stopStates,
+  };
+}

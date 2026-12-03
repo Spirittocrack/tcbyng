@@ -1,0 +1,396 @@
+package io.github.wilsonwan.whaleshark.connection
+
+import io.github.wilsonwan.whaleshark.protocol.AGENT_FIELDS
+import io.github.wilsonwan.whaleshark.protocol.AUTOMATION_NOTICES
+import io.github.wilsonwan.whaleshark.protocol.AppRecord
+import io.github.wilsonwan.whaleshark.protocol.BUILDS
+import io.github.wilsonwan.whaleshark.protocol.BUILD_FILES
+import io.github.wilsonwan.whaleshark.protocol.CHANGE_NOTICES
+import io.github.wilsonwan.whaleshark.protocol.CONVERSATION_SEARCH
+import io.github.wilsonwan.whaleshark.protocol.CallException
+import io.github.wilsonwan.whaleshark.protocol.CallFailure
+import io.github.wilsonwan.whaleshark.protocol.ClientConnection
+import io.github.wilsonwan.whaleshark.protocol.Computers
+import io.github.wilsonwan.whaleshark.protocol.ConnectionEnd
+import io.github.wilsonwan.whaleshark.protocol.ConnectionState
+import io.github.wilsonwan.whaleshark.protocol.DEVICES
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_INPUT
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_MAKE
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_PAIR
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_PHONES
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_START
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_TOOLS
+import io.github.wilsonwan.whaleshark.protocol.DEVICE_USE
+import io.github.wilsonwan.whaleshark.protocol.DirectoryStore
+import io.github.wilsonwan.whaleshark.protocol.Event
+import io.github.wilsonwan.whaleshark.protocol.FILE_NAMES
+import io.github.wilsonwan.whaleshark.protocol.GITHUB_REPOSITORIES
+import io.github.wilsonwan.whaleshark.protocol.GITHUB_SIGN_IN
+import io.github.wilsonwan.whaleshark.protocol.GITHUB_TOOL
+import io.github.wilsonwan.whaleshark.protocol.GOING_BACK
+import io.github.wilsonwan.whaleshark.protocol.GO_ON
+import io.github.wilsonwan.whaleshark.protocol.GROWN_ITEMS
+import io.github.wilsonwan.whaleshark.protocol.GUEST_NOTICES
+import io.github.wilsonwan.whaleshark.protocol.Guests
+import io.github.wilsonwan.whaleshark.protocol.Hello
+import io.github.wilsonwan.whaleshark.protocol.Hub
+import io.github.wilsonwan.whaleshark.protocol.HubMcp
+import io.github.wilsonwan.whaleshark.protocol.IMAGE_READ
+import io.github.wilsonwan.whaleshark.protocol.KEEP_RUNS
+import io.github.wilsonwan.whaleshark.protocol.ListedComputer
+import io.github.wilsonwan.whaleshark.protocol.MAX_WAITING_CALLS
+import io.github.wilsonwan.whaleshark.protocol.MESSAGE_KEYS
+import io.github.wilsonwan.whaleshark.protocol.MISSIONS
+import io.github.wilsonwan.whaleshark.protocol.NEW_FOLDER
+import io.github.wilsonwan.whaleshark.protocol.OtherServerException
+import io.github.wilsonwan.whaleshark.protocol.PORT_STREAMS
+import io.github.wilsonwan.whaleshark.protocol.PROJECT_CHOICES
+import io.github.wilsonwan.whaleshark.protocol.PROJECT_PLACES
+import io.github.wilsonwan.whaleshark.protocol.PROOFS
+import io.github.wilsonwan.whaleshark.protocol.PageRead
+import io.github.wilsonwan.whaleshark.protocol.Phones
+import io.github.wilsonwan.whaleshark.protocol.PortStreams
+import io.github.wilsonwan.whaleshark.protocol.ProtocolLimits
+import io.github.wilsonwan.whaleshark.protocol.QUEUE_ACTIONS
+import io.github.wilsonwan.whaleshark.protocol.QUEUE_EDITS
+import io.github.wilsonwan.whaleshark.protocol.READ_ALOUD
+import io.github.wilsonwan.whaleshark.protocol.SAY_INSTEAD
+import io.github.wilsonwan.whaleshark.protocol.SCHEDULES
+import io.github.wilsonwan.whaleshark.protocol.SESSIONS_GO_ON
+import io.github.wilsonwan.whaleshark.protocol.SESSION_LINKS
+import io.github.wilsonwan.whaleshark.protocol.SESSION_PORTS
+import io.github.wilsonwan.whaleshark.protocol.SHARED_PROJECTS
+import io.github.wilsonwan.whaleshark.protocol.SIDE_CHATS
+import io.github.wilsonwan.whaleshark.protocol.SKILLS
+import io.github.wilsonwan.whaleshark.protocol.SPEECH_RECOMMENDATION
+import io.github.wilsonwan.whaleshark.protocol.SavedSettings
+import io.github.wilsonwan.whaleshark.protocol.SessionMethods
+import io.github.wilsonwan.whaleshark.protocol.TERMINAL_READ
+import io.github.wilsonwan.whaleshark.protocol.TerminalOutput
+import io.github.wilsonwan.whaleshark.protocol.VisualCheck
+import io.github.wilsonwan.whaleshark.protocol.VisualChecks
+import io.github.wilsonwan.whaleshark.protocol.readPage
+import io.github.wilsonwan.whaleshark.protocol.uploadAttachment
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.filterIsInstance
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.json.JsonObject
+
+/** The protocol's limit, less the directory's one subscribe and the one `ping`. */
+const val MAX_CALLS = MAX_WAITING_CALLS - 2
+
+private val PING_LIMIT = 10.seconds
+
+internal sealed interface SessionEnd {
+    val message: String
+
+    data class Incompatible(val server: Hello, override val message: String) : SessionEnd
+
+    data class PingUnanswered(override val message: String) : SessionEnd
+
+    data class OtherServer(override val message: String) : SessionEnd
+
+    data class Ended(override val message: String) : SessionEnd
+}
+
+private fun Duration.seconds() =
+    inWholeMilliseconds.toBigDecimal().movePointLeft(3).stripTrailingZeros().toPlainString()
+
+private sealed interface Arrival {
+    class Told(val event: Event) : Arrival
+
+    class Printed(val output: TerminalOutput) : Arrival
+}
+
+internal class ProtocolSession(
+    private val carrier: AttachCarrier,
+    private val name: () -> String,
+    appVersion: String,
+    lastTransfer: Long = 0,
+    visuals: VisualDrawing? = null,
+    features: List<String> =
+        listOfNotNull(
+            "dictation",
+            "dictation-engines",
+            READ_ALOUD,
+            "favorites",
+            GROWN_ITEMS,
+            Phones.FEATURE,
+            Phones.NAMES,
+            Computers.FEATURE,
+            "project-icons",
+            SESSION_LINKS,
+            IMAGE_READ,
+            SESSION_PORTS,
+            PORT_STREAMS,
+            SCHEDULES,
+            AUTOMATION_NOTICES,
+            MISSIONS,
+            Guests.FEATURE,
+            GUEST_NOTICES,
+            Guests.LOANS,
+            CHANGE_NOTICES,
+            CONVERSATION_SEARCH,
+            SPEECH_RECOMMENDATION,
+            SAY_INSTEAD,
+            SIDE_CHATS,
+            FILE_NAMES,
+            GO_ON,
+            SESSIONS_GO_ON,
+            GOING_BACK,
+            KEEP_RUNS,
+            AGENT_FIELDS,
+            GITHUB_SIGN_IN,
+            GITHUB_TOOL,
+            NEW_FOLDER,
+            GITHUB_REPOSITORIES,
+            SHARED_PROJECTS,
+            PROJECT_PLACES,
+            PROJECT_CHOICES,
+            SavedSettings.FEATURE,
+            Hub.FEATURE,
+            HubMcp.FEATURE,
+            Hub.REACH,
+            AppRecord.FEATURE,
+            QUEUE_EDITS,
+            TERMINAL_READ,
+            QUEUE_ACTIONS,
+            DEVICES,
+            DEVICE_INPUT,
+            DEVICE_USE,
+            BUILDS,
+            BUILD_FILES,
+            PROOFS,
+            DEVICE_START,
+            DEVICE_MAKE,
+            DEVICE_PHONES,
+            DEVICE_PAIR,
+            DEVICE_TOOLS,
+            MESSAGE_KEYS,
+            SKILLS,
+            visuals?.let { VisualChecks.FEATURE },
+        ),
+) {
+    val ports = PortStreams(carrier::write) { carrier.writeFrame(it, null) }
+    private val client = ClientConnection(carrier::write, appVersion, features, ports)
+    private val checking = visuals?.let { VisualChecking(client, it, ::readPage) }
+    private val closedBecause = CompletableDeferred<SessionEnd>()
+    private val checks = Channel<Duration>(Channel.CONFLATED)
+    private val undelivered = ArrayDeque<Arrival>()
+    private val delivery = Mutex()
+    private val freeCalls = Semaphore(MAX_CALLS)
+    private val transfers = AtomicLong(lastTransfer)
+
+    init {
+        client.addEventMessageListener { undelivered.add(Arrival.Told(it)) }
+        client.addOutputListener { undelivered.add(Arrival.Printed(it)) }
+    }
+
+    val isOpen: Boolean
+        get() = client.state.value is ConnectionState.Open && !carrier.hasEnded
+
+    /**
+     * Without a [directory] the server sends nothing that was not asked for. [greeted] is called
+     * after the server's hello. The session ends when it is not the server [expected] by its id.
+     */
+    suspend fun start(
+        directory: DirectoryStore?,
+        expected: String? = null,
+        greeted: () -> Unit = {},
+    ): ConnectionState.Open? {
+        directory?.follow(client)
+        client.open()
+        val open =
+            client.state.first { it != ConnectionState.AwaitingHello } as? ConnectionState.Open
+                ?: return null
+        greeted()
+        if (directory != null) subscribe(directory, expected)
+        else if (expected != null && describe()?.id != expected) end(otherServer())
+        return open.takeIf { client.state.value is ConnectionState.Open }
+    }
+
+    private suspend fun subscribe(directory: DirectoryStore, expected: String?) {
+        try {
+            directory.subscribe(expected = expected)
+        } catch (_: CallException) {
+            end(ended("The server on ${name()} did not send its directory."))
+        } catch (_: OtherServerException) {
+            end(otherServer())
+        }
+    }
+
+    private fun otherServer() =
+        SessionEnd.OtherServer(cutMessage("Another server answered than the one on ${name()}."))
+
+    /** What the server says about its computer now. An event tells each later change. */
+    suspend fun describe(): ListedComputer? =
+        Computers.subscribe().let { call ->
+            try {
+                call.method.result(client.call(call.method.name, call.params)).computer
+            } catch (_: CallException) {
+                null
+            }
+        }
+
+    suspend fun read(
+        events: MutableSharedFlow<Event>,
+        output: MutableSharedFlow<TerminalOutput> = MutableSharedFlow(),
+    ) {
+        while (true) {
+            delivery.withLock {
+                client.receive(carrier.incoming.receiveCatching().getOrNull() ?: return)
+            }
+            while (undelivered.isNotEmpty()) when (val arrival = undelivered.removeFirst()) {
+                is Arrival.Told -> events.emit(arrival.event)
+                is Arrival.Printed -> output.emit(arrival.output)
+            }
+        }
+    }
+
+    suspend fun watchCarrier() {
+        val end = carrier.awaitEnd()
+        delivery.withLock { end(ended(end.message)) }
+    }
+
+    /** A server that does not take the name is no reason to end the connection. */
+    suspend fun introduce(phone: String, publicKey: ByteArray?) {
+        val call = Phones.introduce(phone, publicKey)
+        try {
+            client.call(call.method.name, call.params)
+        } catch (_: CallException) {}
+    }
+
+    fun check(limit: Duration = PING_LIMIT) {
+        checks.trySend(limit)
+    }
+
+    suspend fun answerChecks() {
+        for (limit in checks) {
+            if (!answers(limit))
+                end(
+                    SessionEnd.PingUnanswered(
+                        cutMessage("${name()} did not answer within ${limit.seconds()} seconds.")
+                    )
+                )
+        }
+    }
+
+    /** False when a `ping` got no reply in time. A connection that ended counts as answered. */
+    suspend fun answers(limit: Duration = PING_LIMIT) = withTimeoutOrNull(limit) { ping() } != null
+
+    suspend fun answerVisualChecks() {
+        checking?.answer()
+    }
+
+    private suspend fun readPage(wanted: VisualCheck): PageRead {
+        val asked = readPage(wanted.session, wanted.page)
+        return asked.method.result(call(asked.method.name, asked.params))
+    }
+
+    private suspend fun ping() {
+        try {
+            client.ping()
+        } catch (e: CallException) {
+            if (e.failure == CallFailure.TooManyWaiting) awaitCancellation()
+        }
+    }
+
+    suspend fun call(method: String, params: JsonObject) = withCall {
+        if (method == SessionMethods.dictationAudio.name)
+            coroutineScope {
+                client.call(method, params) { carrier.writeRequest(it, coroutineContext.job) }
+            }
+        else client.call(method, params)
+    }
+
+    fun sendData(transfer: Long, data: ByteArray) = client.sendData(transfer, data)
+
+    suspend fun upload(upload: Upload) = withCall {
+        val transfer = transfers.incrementAndGet()
+        if (transfer > ProtocolLimits.MAX_UPLOAD_TRANSFER)
+            throw CallException(CallFailure.TooManyWaiting)
+        val call = uploadAttachment(upload.name, upload.size, transfer.toInt())
+        coroutineScope {
+            val ended =
+                launch(start = CoroutineStart.UNDISPATCHED) {
+                    client.state.filterIsInstance<ConnectionState.Ended>().first()
+                    throw ConnectionEndedException(awaitEnd().message)
+                }
+            try {
+                val reply = upload.withSource { source ->
+                    val lastStarted = AtomicBoolean(upload.size == 0L)
+                    val result =
+                        async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                            val received =
+                                client.call(call.method.name, call.params) {
+                                    carrier.writeRequest(it, coroutineContext.job)
+                                }
+                            if (!lastStarted.get()) throw IOException()
+                            received
+                        }
+                    upload.stream(source, transfer.toInt()) { frame, last ->
+                        carrier.writeFrame(frame, if (last) ({ lastStarted.set(true) }) else null)
+                    }
+                    result
+                }
+                reply.await()
+            } finally {
+                ended.cancel()
+            }
+        }
+    }
+
+    private suspend inline fun withCall(block: () -> JsonObject): JsonObject {
+        if (!freeCalls.tryAcquire()) throw CallException(CallFailure.TooManyWaiting)
+        try {
+            return block()
+        } catch (e: CallException) {
+            if (!e.sent && e.failure is CallFailure.Ended) throw NotConnectedException()
+            throw if (e.failure is CallFailure.Ended) ConnectionEndedException(awaitEnd().message)
+            else e
+        } finally {
+            freeCalls.release()
+        }
+    }
+
+    fun end(cause: SessionEnd) {
+        closedBecause.complete(cause)
+        client.close()
+    }
+
+    suspend fun awaitEnd(): SessionEnd =
+        when (val end = client.state.filterIsInstance<ConnectionState.Ended>().first().end) {
+            is ConnectionEnd.Incompatible ->
+                SessionEnd.Incompatible(
+                    end.serverHello,
+                    cutMessage("The server on ${name()} speaks another version of the protocol."),
+                )
+            is ConnectionEnd.Bye ->
+                ended(end.message.ifBlank { "The server on ${name()} ended the connection." })
+            is ConnectionEnd.ProtocolError ->
+                ended("This app could not read the server on ${name()}: ${end.problem}.")
+            ConnectionEnd.NoPreamble ->
+                ended("${name()} did not answer with the Whaleshark protocol.")
+            ConnectionEnd.Closed -> closedBecause.await()
+        }
+
+    private fun ended(message: String) = SessionEnd.Ended(cutMessage(serverText(message)))
+}

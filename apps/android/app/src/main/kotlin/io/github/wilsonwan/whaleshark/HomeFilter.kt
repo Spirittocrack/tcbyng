@@ -1,0 +1,167 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.github.wilsonwan.whaleshark.protocol.DirectorySnapshot
+import io.github.wilsonwan.whaleshark.protocol.EntityData
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import io.github.wilsonwan.whaleshark.theme.rowCorner
+
+internal fun DirectorySnapshot.archivedCount() =
+    entities.values.firstNotNullOfOrNull { (it.data as? EntityData.Machine)?.archivedSessions }
+
+@Composable
+internal fun SectionHeading(text: String, modifier: Modifier = Modifier, side: Dp = 24.dp) {
+    Text(
+        text,
+        modifier.padding(start = side, top = 20.dp, end = side, bottom = 8.dp).semantics {
+            heading()
+        },
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+/** A group that is one line until the person opens it in place. */
+@Composable
+internal fun FoldedHeading(
+    text: String,
+    count: Int,
+    open: Boolean,
+    tag: String,
+    toggle: () -> Unit,
+) {
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(horizontal = 8.dp)
+            .padding(top = 8.dp)
+            .clip(RoundedCornerShape(rowCorner))
+            .clickable(role = Role.Button, onClick = toggle)
+            .heightIn(min = touchTarget)
+            .testTag(tag)
+            .semantics {
+                heading()
+                stateDescription = if (open) "Expanded" else "Collapsed"
+            }
+            .padding(horizontal = 16.dp),
+        Arrangement.spacedBy(8.dp),
+        Alignment.CenterVertically,
+    ) {
+        val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+        Text(
+            text,
+            Modifier.weight(1f),
+            color = quiet,
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        Text("$count", color = quiet, style = MaterialTheme.typography.bodyMedium)
+        RowEnd(if (open) LineIcons.chevronDown else LineIcons.chevronRight)
+    }
+}
+
+/** What the search looks through: everything, one connection, or one project. */
+@Composable
+internal fun SearchChips(
+    sources: List<HomeSource>,
+    filter: HomeFilter,
+    change: (HomeFilter) -> Unit,
+) {
+    val several = sources.size > 1
+    HeaderChip("All", "filter-all", !filter.active) { change(HomeFilter()) }
+    if (several)
+        for (source in sources) key(source.id) {
+            HeaderChip(
+                source.name,
+                "filter-${source.id}",
+                filter.connection == source.id,
+                { ConnectionIcon(source.icon) },
+            ) {
+                change(HomeFilter(source.id))
+            }
+        }
+    val about = sources.filter { filter.connection == null || filter.connection == it.id }
+    val projects =
+        remember(about.map { it.id to it.directory }) {
+            joinProjects(about.map { it.id to it.directory })
+        }
+    for (project in projects) key(project.id) {
+        val own = ProjectFilter(project.places.associate { it.machine to it.project.id })
+        val computers = about.filter { it.id in own.places }.joinToString { it.name }
+        HeaderChip(
+            project.name,
+            "project-${project.places.first().project.id}",
+            filter.project == own,
+            label = if (several) "${project.name}, on $computers" else project.name,
+        ) {
+            change(filter.copy(project = own))
+        }
+    }
+}
+
+/** Shows and changes which connection a page is about. Absent while there is only one. */
+@Composable
+internal fun ConnectionChip(
+    machines: List<Machine>,
+    current: Machine?,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+    all: (() -> Unit)? = null,
+    choose: (String) -> Unit,
+) {
+    if (machines.size < 2) return
+    var open by rememberSaveable { mutableStateOf(false) }
+    val name = current?.name ?: "All computers"
+    Chip(
+        name,
+        "choose-connection",
+        modifier,
+        label = "Connection: $name",
+        icon = current?.let { { ConnectionIcon(it.icon) } },
+        opens = true,
+        enabled = enabled,
+    ) {
+        open = true
+    }
+    if (open)
+        Sheet("Connection", { open = false }) {
+            LazyColumn(
+                Modifier.weight(1f, fill = false),
+                contentPadding = PaddingValues(vertical = 8.dp),
+            ) {
+                if (all != null)
+                    item {
+                        Option("All computers", "connection-all", current == null) {
+                            open = false
+                            all()
+                        }
+                    }
+                items(machines, { it.entry.id }) { machine ->
+                    Option(
+                        machine.name,
+                        "connection-${machine.entry.id}",
+                        machine.entry.id == current?.entry?.id,
+                        detail = trouble(machine.name, machine.state())?.let { "Not connected" },
+                    ) {
+                        open = false
+                        choose(machine.entry.id)
+                    }
+                }
+            }
+        }
+}

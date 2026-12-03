@@ -1,0 +1,498 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { routeForge } from "../forge/source";
+import { moveReason } from "./worktree-actions";
+import type { ArchivePart } from "./merged-archive";
+import { cloneStore, type CloneSnapshot } from "./clones";
+import type { SessionSource, SourceMachine } from "./data";
+import { appFailures, failed, ok, type Outcome } from "./project-actions";
+import { missingMachine, splitId } from "./whole-id";
+
+export const staleReset = failed<never>(appFailures.not_connected);
+
+type Explicit = SessionSource<[machine: string]>;
+type Directory = Pick<
+  Explicit,
+  | "subscribe"
+  | "getState"
+  | "subscribeConnection"
+  | "getConnection"
+  | "subscribeNotifications"
+  | "retain"
+  | "searchArchived"
+  | "searchInside"
+  | "loadArchived"
+>;
+const noop = () => {};
+const empty = cloneStore(async () => failed(missingMachine)).actions.getClones();
+const clones = new WeakMap<CloneSnapshot, CloneSnapshot>();
+
+export function routed(
+  directory: Directory,
+  part: (machine: string) => ArchivePart | undefined,
+  known: (id: string) => boolean,
+  flush: () => void,
+): Explicit {
+  function currentPrices(shown: SourceMachine | undefined, source: SessionSource) {
+    return (
+      shown?.connection === source.getConnection() &&
+      JSON.stringify(shown.settings?.priceOverrides ?? []) ===
+        JSON.stringify(source.getState()?.settings?.priceOverrides ?? [])
+    );
+  }
+  function problem(machine: string) {
+    return known(machine) ? appFailures.not_connected : missingMachine;
+  }
+  async function call<T>(
+    machine: string,
+    run: (source: SessionSource, target: ArchivePart) => Promise<Outcome<T>>,
+  ): Promise<Outcome<T>> {
+    const target = part(machine);
+    if (!target?.ready()) return failed(problem(machine));
+    const outcome = await run(target.source, target);
+    return target.retired.aborted ? failed(appFailures.connection_lost) : outcome;
+  }
+  function entity<T>(
+    whole: string,
+    run: (source: SessionSource, id: string, target: ArchivePart) => Promise<Outcome<T>>,
+  ) {
+    const parsed = splitId(whole);
+    if (!parsed) return Promise.resolve(failed<T>(missingMachine));
+    return call(parsed.machine, (source, target) => run(source, parsed.id, target));
+  }
+  function subscribe(whole: string, start: (target: ArchivePart, id: string) => () => void) {
+    const parsed = splitId(whole);
+    const target = parsed && part(parsed.machine);
+    if (!parsed || !target || target.retired.aborted) return noop;
+    const stop = start(target, parsed.id);
+    target.retired.addEventListener("abort", stop, { once: true });
+    return () => {
+      target.retired.removeEventListener("abort", stop);
+      if (!target.retired.aborted) stop();
+    };
+  }
+  return {
+    forge: (project) => routeForge(project, part),
+    ...directory,
+    watch: (params) =>
+      entity(params.session, (source, session) => source.watch({ ...params, session })),
+    links: (method, params) =>
+      entity(params.session, (source, session) => source.links(method, { ...params, session })),
+    keep: (id, kept) => entity(id, (s, key) => s.keep(key, kept)),
+    pin: (id) => entity(id, (s, key) => s.pin(key)),
+    unpin: (id) => entity(id, (s, key) => s.unpin(key)),
+    rename: (id, title) => entity(id, (s, key) => s.rename(key, title)),
+    snooze: (id, until) => entity(id, (s, key) => s.snooze(key, until)),
+    wake: (id) => entity(id, (s, key) => s.wake(key)),
+    goOn: (id, on) => entity(id, (s, key) => s.goOn(key, on)),
+    archive: (id) => entity(id, (s, key) => s.archive(key)),
+    unarchive: (id) => entity(id, (s, key) => s.unarchive(key)),
+    markRead: (id) => entity(id, (s, key) => s.markRead(key)),
+    markUnread: (id) => entity(id, (s, key) => s.markUnread(key)),
+    markSeen: (id) => entity(id, (s, key) => s.markSeen(key)),
+    switchAgent: (id, agent) => entity(id, (s, key) => s.switchAgent(key, agent)),
+    listCommands: (id) => entity(id, (s, key) => s.listCommands(key)),
+    listBases: (id) => entity(id, (s, key) => s.listBases(key)),
+    setWorktreeSettings: (id, change) => entity(id, (s, key) => s.setWorktreeSettings(key, change)),
+    moveToWorktree: async (whole, branch) => {
+      const parsed = splitId(whole);
+      const target = parsed && part(parsed.machine);
+      if (!parsed || !target?.ready()) return failed(appFailures.not_connected, "not_connected");
+      const connection = target.source.getConnection();
+      if (
+        directory.getState()?.machines.find((m) => m.id === parsed.machine)?.connection !==
+        connection
+      )
+        return failed(appFailures.not_connected, "not_connected");
+      const row = target.source.getState()?.sessions.find((s) => s.id === parsed.id);
+      if (!row) return failed("Session not found.", "not_found");
+      const reason = moveReason(target.source, row);
+      if (reason) return failed(reason);
+      const outcome = await target.source.moveToWorktree(parsed.id, branch);
+      if (target.retired.aborted) return failed(appFailures.connection_lost, "connection_lost");
+      return outcome.ok
+        ? ok({ ...outcome.value, session: target.translate.session(outcome.value.session) })
+        : outcome;
+    },
+    worktreeDetails: (id) => entity(id, (s, key) => s.worktreeDetails(key)),
+    checkWorktree: (id) => entity(id, (s, key) => s.checkWorktree(key)),
+    removeWorktree: (id, fingerprint, remove) =>
+      entity(id, (s, key) => s.removeWorktree(key, fingerprint, remove)),
+    listSkills: (agent, target) => {
+      if ((target.session !== undefined) === (target.project !== undefined))
+        return Promise.resolve(failed(missingMachine));
+      return target.session !== undefined
+        ? entity(target.session, (s, session) => s.listSkills(agent, { session }))
+        : entity(target.project!, (s, project) => s.listSkills(agent, { project }));
+    },
+    findFiles: (target, query) => {
+      if ((target.session !== undefined) === (target.project !== undefined))
+        return Promise.resolve(failed(missingMachine));
+      return target.session !== undefined
+        ? entity(target.session, (s, session) => s.findFiles({ session }, query))
+        : entity(target.project!, (s, project) => s.findFiles({ project }, query));
+    },
+    send: (id, ...args) => entity(id, (s, key) => s.send(key, ...args)),
+    sessionPoints: (id) => entity(id, (s, key) => s.sessionPoints(key)),
+    goBack: (id, ...args) => entity(id, (s, key) => s.goBack(key, ...args)),
+    undoGoBack: (id, files) => entity(id, (s, key) => s.undoGoBack(key, files)),
+    copySession: (id, item) =>
+      entity(id, async (s, key, { translate }) => {
+        const copy = await s.copySession(key, item);
+        return copy.ok ? ok(translate.key(copy.value)) : copy;
+      }),
+    queue: (id) =>
+      entity(id, async (s, key, { translate }) => {
+        const entries = await s.queue(key);
+        return entries.ok ? ok(entries.value.map(translate.sender)) : entries;
+      }),
+    unqueue: (id, entry) => entity(id, (s, key) => s.unqueue(key, entry)),
+    editQueued: (id, ...args) => entity(id, (s, key) => s.editQueued(key, ...args)),
+    moveQueued: (id, ...args) => entity(id, (s, key) => s.moveQueued(key, ...args)),
+    sendQueued: (id, entry) => entity(id, (s, key) => s.sendQueued(key, entry)),
+    restoreQueued: (id, entry) => entity(id, (s, key) => s.restoreQueued(key, entry)),
+    setModel: (id, ...args) => entity(id, (s, key) => s.setModel(key, ...args)),
+    compact: (id) => entity(id, (s, key) => s.compact(key)),
+    stop: (id) => entity(id, (s, key) => s.stop(key)),
+    stopSubagent: (id, item) =>
+      entity(id, async (source, key) => {
+        const connection = source.getConnection();
+        const shown = directory.getState();
+        const current = source.getState()?.sessions.find((row) => row.id === key);
+        if (
+          !shown?.machines.some((row) => row.connection === connection) ||
+          current?.agent !== shown.sessions.find((row) => row.id === id)?.agent
+        )
+          return failed(appFailures.connection_lost);
+        return source.stopSubagent(key, item);
+      }),
+    stopBackground: (id, ...args) => entity(id, (s, key) => s.stopBackground(key, ...args)),
+    listPorts: (id) => entity(id, (s, key) => s.listPorts(key)),
+    openSideChat: (id, fresh) =>
+      entity(id, async (s, key, { translate }) => {
+        const chat = await s.openSideChat(key, fresh);
+        return chat.ok ? ok(translate.sideChat(chat.value)) : chat;
+      }),
+    askSideChat: (id, text) => entity(id, (s, key) => s.askSideChat(key, text)),
+    stopSideChat: (id) => entity(id, (s, key) => s.stopSideChat(key)),
+    deleteSideChat: (id) => entity(id, (s, key) => s.deleteSideChat(key)),
+    restoreSideChat: (id) =>
+      entity(id, async (s, key, { translate }) => {
+        const chat = await s.restoreSideChat(key);
+        return chat.ok ? ok(translate.sideChat(chat.value)) : chat;
+      }),
+    watchSideChat: (whole, listener) =>
+      subscribe(whole, ({ source, translate, retired }, id) =>
+        source.watchSideChat(id, (chat) => {
+          if (!retired.aborted) listener(translate.sideChat(chat));
+        }),
+      ),
+    answer: (id, ...args) => entity(id, (s, key) => s.answer(key, ...args)),
+    requestDetails: (id, request) => entity(id, (s, key) => s.requestDetails(key, request)),
+    setMode: (id, mode) => entity(id, (s, key) => s.setMode(key, mode)),
+    readPicture: (id, ...args) => entity(id, (s, key) => s.readPicture(key, ...args)),
+    readVideo: (id, ...args) => entity(id, (s, key) => s.readVideo(key, ...args)),
+    listPages: (id) => entity(id, (s, key) => s.listPages(key)),
+    restorePage: (id, page, version) => entity(id, (s, key) => s.restorePage(key, page, version)),
+    projectIcon: (whole) => {
+      const parsed = splitId(whole);
+      return (parsed && part(parsed.machine)?.source.projectIcon(parsed.id)) ?? null;
+    },
+    watchProjectIcon: (whole, listener) =>
+      subscribe(whole, ({ source }, id) => source.watchProjectIcon(id, listener)),
+    setProjectApart: (id, apart) => entity(id, (s, key) => s.setProjectApart(key, apart)),
+    renameProject: (id, name) => entity(id, (s, key) => s.renameProject(key, name)),
+    holdsSomethingToTrust: (id) => entity(id, (s, key) => s.holdsSomethingToTrust(key)),
+    setProjectChoices: (id, change) => entity(id, (s, key) => s.setProjectChoices(key, change)),
+    listProjectIcons: (id) => entity(id, (s, key) => s.listProjectIcons(key)),
+    setProjectTrust: (id, trust) => entity(id, (s, key) => s.setProjectTrust(key, trust)),
+    setProjectVariables: (id, env, changed) =>
+      entity(id, (s, key) => s.setProjectVariables(key, env, changed)),
+    setProjectSecret: (id, name, value) =>
+      entity(id, (s, key) => s.setProjectSecret(key, name, value)),
+    projectRemoval: (id) => entity(id, (s, key) => s.projectRemoval(key)),
+    removeProject: (id) => entity(id, (s, key) => s.removeProject(key)),
+    async fetchTimeline(whole, before) {
+      const parsed = splitId(whole);
+      const target = parsed && part(parsed.machine);
+      if (!parsed || !target?.ready()) throw Error(problem(parsed?.machine ?? ""));
+      const page = await target.source.fetchTimeline(parsed.id, before);
+      if (target.retired.aborted) throw Error(appFailures.connection_lost);
+      return target.translate.page(page);
+    },
+    async fetchEdits(whole, before) {
+      const parsed = splitId(whole);
+      const target = parsed && part(parsed.machine);
+      if (!parsed || !target?.ready()) throw Error(problem(parsed?.machine ?? ""));
+      const page = await target.source.fetchEdits(parsed.id, before);
+      if (target.retired.aborted) throw Error(appFailures.connection_lost);
+      return page && { ...target.translate.page(page), commandsRan: page.commandsRan };
+    },
+    showReference: (whole, settled) =>
+      subscribe(whole, (target, id) => {
+        if (!settled) return target.source.showReference(id);
+        return target.source.showReference(id, () => {
+          flush();
+          settled();
+        });
+      }),
+    subscribeTimeline(whole, listener) {
+      return subscribe(whole, (target, id) =>
+        target.source.subscribeTimeline(id, {
+          item: (item) => {
+            if (!target.retired.aborted) listener.item(target.translate.item(item));
+          },
+          held: (page) => {
+            if (!target.retired.aborted) listener.held?.(target.translate.page(page));
+          },
+          reload: (page) => {
+            if (!target.retired.aborted) listener.reload(target.translate.page(page));
+          },
+        }),
+      );
+    },
+    async startSession(request) {
+      const parsed = splitId(request.project);
+      const target = parsed && part(parsed.machine);
+      if (!parsed || !target?.ready())
+        return { outcome: "not-started", failure: { message: problem(parsed?.machine ?? "") } };
+      const result = await target.source.startSession({ ...request, project: parsed.id });
+      if (target.retired.aborted)
+        return { outcome: "not-started", failure: { message: appFailures.connection_lost } };
+      return result.outcome === "not-started"
+        ? result
+        : { ...result, session: target.translate.key(result.session) };
+    },
+    cleanupPlan: (machine, signal) =>
+      call(machine, async (s, { translate }) => {
+        const reply = await s.cleanupPlan(signal);
+        if (!reply.ok) return reply;
+        const { proposed, skipped, names } = reply.value;
+        const qualify = <T extends { session: string }>(item: T) => ({
+          ...item,
+          session: translate.key(item.session),
+        });
+        return ok({
+          ...reply.value,
+          proposed: proposed.map(qualify),
+          skipped: skipped.map(qualify),
+          names:
+            names &&
+            new Map(
+              [...names].map(([id, row]) => [
+                translate.key(id),
+                { ...row, project: translate.key(row.project) },
+              ]),
+            ),
+        });
+      }),
+    cleanUp: (machine, selection) =>
+      call(machine, async (s, { translate }) => {
+        const ids = (items: string[]) =>
+          items.flatMap((item) => {
+            const key = splitId(item);
+            return key?.machine === machine ? [key.id] : [];
+          });
+        const remove = ids(selection.remove);
+        const deleteBranches = ids(selection.deleteBranches);
+        if (
+          remove.length !== selection.remove.length ||
+          deleteBranches.length !== selection.deleteBranches.length
+        )
+          return failed(missingMachine);
+        const reply = await s.cleanUp({ plan: selection.plan, remove, deleteBranches });
+        return reply.ok
+          ? ok({
+              results: reply.value.results.map((item) => ({
+                ...item,
+                session: translate.key(item.session),
+              })),
+            })
+          : reply;
+      }),
+    diagnostics: (machine, params) =>
+      call(machine, async (source, { translate }) => {
+        const reply = await source.diagnostics(params);
+        return reply.ok
+          ? ok({
+              ...reply.value,
+              turns: reply.value.turns.map((turn) => ({
+                ...turn,
+                session: translate.key(turn.session),
+              })),
+            })
+          : reply;
+      }),
+    exportRecord: (machine, hours) => call(machine, (source) => source.exportRecord(hours)),
+    recordReceiver: (machine) => call(machine, (source) => source.recordReceiver()),
+    setRecordReceiver: (machine, params) =>
+      call(machine, (source) => source.setRecordReceiver(params)),
+    removeRecordReceiver: (machine) => call(machine, (source) => source.removeRecordReceiver()),
+    testRecordReceiver: (machine, params) =>
+      call(machine, (source) => source.testRecordReceiver(params)),
+    usageReport: (machine, params) =>
+      call(machine, async (source) => {
+        const shown = directory.getState()?.machines.find((row) => row.id === machine);
+        const stale = () => failed<never>("The connection or prices changed. Refresh usage.");
+        if (!currentPrices(shown, source)) return stale();
+        const reply = await source.usageReport(params);
+        return currentPrices(shown, source) ? reply : stale();
+      }),
+    usageLimits: (machine, params) => call(machine, (s) => s.usageLimits(params)),
+    spendReset: (machine, params) => {
+      const target = part(machine);
+      const shown = directory.getState()?.machines.find((row) => row.id === machine);
+      if (!target?.ready() || shown?.connection !== target.source.getConnection())
+        return Promise.resolve(staleReset);
+      return call(machine, (source) => source.spendReset(params));
+    },
+    listAgents: (machine, fresh) => call(machine, (s) => s.listAgents(fresh)),
+    listModels: (machine, ...args) => call(machine, (s) => s.listModels(...args)),
+    upload: (machine, ...args) => call(machine, (s) => s.upload(...args)),
+    uploadRecording: (machine, ...args) => call(machine, (s) => s.uploadRecording(...args)),
+    readRecording: (machine, id) => call(machine, (s) => s.readRecording(id)),
+    listFolder: (machine, params) =>
+      call(machine, async (s, target) => {
+        const reply = await s.listFolder(params);
+        if (!reply.ok) return reply;
+        const qualify = <T extends { project?: string }>(entry: T) =>
+          entry.project === undefined
+            ? entry
+            : { ...entry, project: target.translate.key(entry.project) };
+        return ok({ ...qualify(reply.value), entries: reply.value.entries.map(qualify) });
+      }),
+    findGitFolders: (machine, place) => call(machine, (source) => source.findGitFolders(place)),
+    listRepositories: (machine, params) =>
+      call(machine, (source) => source.listRepositories(params)),
+    projectRepositories: (machine) =>
+      call(machine, async (source, { translate }) => {
+        const found = await source.projectRepositories();
+        return found.ok
+          ? ok(found.value.map((entry) => ({ ...entry, project: translate.key(entry.project) })))
+          : found;
+      }),
+    titleApiState: (machine) => call(machine, (source) => source.titleApiState()),
+    checkTitleApi: (machine, params) => call(machine, (source) => source.checkTitleApi(params)),
+    setTitleKey: (machine, params) => call(machine, (source) => source.setTitleKey(params)),
+    removeTitleKey: (machine) => call(machine, (source) => source.removeTitleKey()),
+    updateSettings: (machine, change) =>
+      call(machine, (source) => {
+        if ("priceOverrides" in change) {
+          const shown = directory.getState()?.machines.find((row) => row.id === machine);
+          if (!shown?.settings || !source.getState()?.settings || !currentPrices(shown, source))
+            return Promise.resolve(
+              failed("The connection or prices changed. Check the latest prices before saving."),
+            );
+        }
+        return source.updateSettings(change);
+      }),
+    followSharedSettings: (machine, names) =>
+      call(machine, (source) => source.followSharedSettings(names)),
+    setAgentSecret: (machine, agent, name, value) =>
+      call(machine, (source) => source.setAgentSecret(agent, name, value)),
+    projectPlaces: (machine) => call(machine, (source) => source.projectPlaces()),
+    readRepository: (machine, repository) =>
+      call(machine, (source) => source.readRepository(repository)),
+    addProject: (machine, path) =>
+      call(machine, async (s, target) => {
+        const result = await s.addProject(path);
+        return result.ok ? ok(target.translate.project(result.value)) : result;
+      }),
+    createProject: (machine, input) =>
+      call(machine, async (s, target) => {
+        const result = await s.createProject(input);
+        return result.ok ? ok(target.translate.project(result.value)) : result;
+      }),
+    bringProject: (machine, what) =>
+      call(machine, async (s, { translate }) => {
+        const brought = await s.bringProject(what);
+        return brought.ok && "project" in brought.value
+          ? ok({ project: translate.key(brought.value.project) })
+          : brought;
+      }),
+    retryConnection: (machine) => part(machine)?.source.retryConnection(),
+    forgeSignIn: (machine) => part(machine)?.source.forgeSignIn() ?? null,
+    setupProviders: (machine, params) => call(machine, (s) => s.setupProviders(params)),
+    setupStart: (machine, params) => call(machine, (s) => s.setupStart(params)),
+    setupStop: (machine, params) => call(machine, (s) => s.setupStop(params)),
+    setupInput: (machine, params) => call(machine, (s) => s.setupInput(params)),
+    setupRuns: (machine, receive) =>
+      call(machine, (s, target) =>
+        s.setupRuns((runs) => {
+          if (!target.retired.aborted) receive?.(runs);
+        }),
+      ),
+    subscribeSetup: (machine, listener) => part(machine)?.source.subscribeSetup(listener) ?? noop,
+    startClone: (machine, input) => call(machine, (s) => s.startClone(input)),
+    cancelClone: (machine, id) => call(machine, (s) => s.cancelClone(id)),
+    dismissClone: (machine, id) => part(machine)?.source.dismissClone(id),
+    retryClones: (machine) => part(machine)?.source.retryClones(),
+    subscribeClones: (machine, listener) => part(machine)?.source.subscribeClones(listener) ?? noop,
+    getClones(machine) {
+      const target = part(machine);
+      if (!target) return empty;
+      const snapshot = target.source.getClones();
+      const held = clones.get(snapshot);
+      if (held) return held;
+      const next = {
+        ...snapshot,
+        clones: snapshot.clones.map((job) =>
+          job.state === "done" ? { ...job, project: target.translate.key(job.project) } : job,
+        ),
+      };
+      clones.set(snapshot, next);
+      return next;
+    },
+  };
+}
+
+export function bind(source: Explicit, machine: string): SessionSource {
+  return {
+    ...source,
+    cleanupPlan: (signal) => source.cleanupPlan(machine, signal),
+    cleanUp: (selection) => source.cleanUp(machine, selection),
+    diagnostics: (params) => source.diagnostics(machine, params),
+    exportRecord: (hours) => source.exportRecord(machine, hours),
+    recordReceiver: () => source.recordReceiver(machine),
+    setRecordReceiver: (params) => source.setRecordReceiver(machine, params),
+    removeRecordReceiver: () => source.removeRecordReceiver(machine),
+    testRecordReceiver: (params) => source.testRecordReceiver(machine, params),
+    usageReport: (params) => source.usageReport(machine, params),
+    usageLimits: (params) => source.usageLimits(machine, params),
+    spendReset: (params) => source.spendReset(machine, params),
+    listAgents: (fresh) => source.listAgents(machine, fresh),
+    listModels: (...args) => source.listModels(machine, ...args),
+    upload: (...args) => source.upload(machine, ...args),
+    uploadRecording: (...args) => source.uploadRecording(machine, ...args),
+    readRecording: (id) => source.readRecording(machine, id),
+    listFolder: (params) => source.listFolder(machine, params),
+    findGitFolders: (place) => source.findGitFolders(machine, place),
+    listRepositories: (params) => source.listRepositories(machine, params),
+    projectRepositories: () => source.projectRepositories(machine),
+    projectPlaces: () => source.projectPlaces(machine),
+    readRepository: (repository) => source.readRepository(machine, repository),
+    addProject: (path) => source.addProject(machine, path),
+    createProject: (input) => source.createProject(machine, input),
+    bringProject: (what) => source.bringProject(machine, what),
+    updateSettings: (change) => source.updateSettings(machine, change),
+    followSharedSettings: (names) => source.followSharedSettings(machine, names),
+    titleApiState: () => source.titleApiState(machine),
+    checkTitleApi: (params) => source.checkTitleApi(machine, params),
+    setTitleKey: (params) => source.setTitleKey(machine, params),
+    removeTitleKey: () => source.removeTitleKey(machine),
+    setAgentSecret: (...args) => source.setAgentSecret(machine, ...args),
+    retryConnection: () => source.retryConnection(machine),
+    forgeSignIn: () => source.forgeSignIn(machine),
+    setupProviders: (params) => source.setupProviders(machine, params),
+    setupStart: (params) => source.setupStart(machine, params),
+    setupStop: (params) => source.setupStop(machine, params),
+    setupInput: (params) => source.setupInput(machine, params),
+    setupRuns: (receive) => source.setupRuns(machine, receive),
+    subscribeSetup: (listener) => source.subscribeSetup(machine, listener),
+    getClones: () => source.getClones(machine),
+    subscribeClones: (listener) => source.subscribeClones(machine, listener),
+    retryClones: () => source.retryClones(machine),
+    startClone: (input) => source.startClone(machine, input),
+    cancelClone: (id) => source.cancelClone(machine, id),
+    dismissClone: (id) => source.dismissClone(machine, id),
+  };
+}

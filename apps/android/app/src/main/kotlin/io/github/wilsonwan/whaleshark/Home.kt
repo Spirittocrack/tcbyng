@@ -1,0 +1,581 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.Snapshot
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.github.wilsonwan.whaleshark.connection.MachineState
+import io.github.wilsonwan.whaleshark.protocol.EntityData
+import io.github.wilsonwan.whaleshark.protocol.FoundPlace
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import io.github.wilsonwan.whaleshark.theme.pageTitle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+/** One project, by its id on each connection that has it. */
+internal data class ProjectFilter(val places: Map<String, String>)
+
+internal data class HomeFilter(
+    val connection: String? = null,
+    val project: ProjectFilter? = null,
+) {
+    val active
+        get() = connection != null || project != null
+
+    fun shows(source: HomeSource) =
+        (connection == null || connection == source.id) &&
+            (project == null || source.id in project.places)
+}
+
+/** Kept above the list, which moves to another place in the window when the phone unfolds. */
+internal class HomeView(
+    val listState: LazyListState,
+    earlier: MutableState<Boolean?>,
+    snoozed: MutableState<Boolean>,
+    search: MutableState<String?>,
+) {
+    /** Null until the person opens or closes it, or until it opened as the only group. */
+    var earlier by earlier
+    var snoozed by snoozed
+
+    /** Null while there is no search. */
+    var search by search
+
+    fun toTop() = listState.requestScrollToItem(0)
+}
+
+@Composable
+internal fun rememberHomeView(): HomeView {
+    val listState = rememberLazyListState()
+    val earlier = rememberSaveable { mutableStateOf<Boolean?>(null) }
+    val snoozed = rememberSaveable { mutableStateOf(false) }
+    val search = rememberSaveable { mutableStateOf<String?>(null) }
+    return remember(listState) { HomeView(listState, earlier, snoozed, search) }
+}
+
+internal class HomeActions(
+    val open: (connection: String, session: String, place: FoundPlace?) -> Unit,
+    val openPlace: (connection: String, session: SessionRow, place: SessionView) -> Unit,
+    val filter: (HomeFilter) -> Unit,
+    val addProject: (String) -> Unit,
+    val openConnection: (String) -> Unit,
+    val start: Starter?,
+    val newSession: (() -> Unit)? = null,
+    val refresh: Refresh? = null,
+)
+
+/** [open] draws the new-session composer in the available height. */
+internal class Starter(
+    val opened: Boolean,
+    val toggle: (Boolean) -> Unit,
+    val open: @Composable (room: Dp) -> Unit,
+)
+
+/**
+ * While it connects, a connection keeps the last trouble it had, so that its line does not blink.
+ * [MachineState.Idle] is a trouble only while it lasts, and leaves the one before it in place.
+ */
+@Composable
+internal fun Machine.source(): HomeSource {
+    val state = state()
+    val installs = installs()
+    var last by remember(sessions) { mutableStateOf<Trouble?>(null) }
+    val trouble =
+        if (state is MachineState.Connecting && !state.starting) last
+        else trouble(name, state).takeUnless { installs }
+    SideEffect { if (state != MachineState.Idle) last = trouble }
+    return HomeSource(
+        entry.id,
+        name,
+        icon,
+        state,
+        shownDirectory(),
+        sessions,
+        trouble,
+        installs,
+        serverId,
+    )
+}
+
+@Composable
+internal fun sessionClock(
+    sources: List<HomeSource>,
+    currentTime: () -> Long = System::currentTimeMillis,
+): Long {
+    val phase by LocalLifecycleOwner.current.lifecycle.currentStateFlow.collectAsState()
+    val directories = sources.map { it.directory }
+    val now by
+        produceState(currentTime(), directories, phase) {
+            while (true) {
+                val time = currentTime()
+                value = time
+                if (phase != Lifecycle.State.RESUMED) break
+                val next =
+                    directories
+                        .asSequence()
+                        .flatMap { it.entities.values }
+                        .mapNotNull { (it.data as? EntityData.Session)?.snoozedUntil }
+                        .filter { it > time }
+                        .minOrNull()
+                delay(if (next == null) 60000L else minOf(60000L, next - time))
+            }
+        }
+    return now
+}
+
+@Composable
+internal fun HomePane(
+    frame: Frame,
+    sources: List<HomeSource>,
+    filter: HomeFilter,
+    view: HomeView,
+    selected: String?,
+    actions: HomeActions,
+    opening: Boolean = false,
+    notice: @Composable () -> Unit = {},
+    currentTime: () -> Long = System::currentTimeMillis,
+) {
+    val now = sessionClock(sources, currentTime)
+    val start = actions.start.takeIf { view.search == null || it?.opened == true || !typing() }
+    val composing = start?.opened == true
+    val focus = LocalFocusManager.current
+    val several = sources.size > 1
+    val shown = sources.filter(filter::shows)
+    val searching = !view.search.isNullOrBlank()
+    val rows = shown.flatMap { source ->
+        key(source.id) {
+            remember(source.directory, filter.project, searching) {
+                source.directory
+                    .sessions(all = searching)
+                    .filter {
+                        filter.project == null ||
+                            it.session.project == filter.project.places[source.id]
+                    }
+                    .map { HomeRow(source.id, it) }
+            }
+        }
+    }
+    val search = view.search
+    val across = sources.across()
+    val list =
+        remember(rows, now, search, across) {
+            homeList(rows, now, search.orEmpty(), across)
+        }
+    val words = search?.let(::searchWords).orEmpty()
+    val further = rememberWordSearch(words, sources)
+    val archived = if (words.isEmpty()) emptyList() else further.archived(shown, filter)
+    val inside = if (words.isEmpty()) emptyList() else further.inside(shown, filter)
+    val byId = sources.associateBy { it.id }
+    val onlyEarlier = list.waiting.isEmpty() && list.recent.isEmpty() && list.earlier.isNotEmpty()
+    val whole = search == null && !filter.active && sources.all { it.directory.cursor != null }
+    SideEffect(onlyEarlier, whole) {
+        if (onlyEarlier && whole && view.earlier == null) view.earlier = true
+    }
+    StayAtTop(view.listState, list.all.firstOrNull()?.key)
+    val swipes = rememberSwipes(view.listState)
+    TabPage(
+        frame,
+        listOfNotNull(
+            actions.newSession?.let {
+                HeaderAction(LineIcons.plus, "New session", "new-session", onClick = it)
+            },
+            if (search == null)
+                HeaderAction(LineIcons.search, "Search", "search") {
+                    start?.toggle(false)
+                    view.search = ""
+                }
+            else null,
+        ),
+        search =
+            search?.let {
+                HeaderSearch(
+                    it,
+                    "Search sessions",
+                    "session-search",
+                    { text ->
+                        view.search = text
+                        view.listState.requestScrollToItem(0)
+                    },
+                    chips = {
+                        SearchChips(sources, filter) {
+                            actions.filter(it)
+                            view.listState.requestScrollToItem(0)
+                        }
+                    },
+                ) {
+                    view.search = null
+                }
+            },
+        refresh = actions.refresh,
+        bottom = start?.let { it.open },
+    ) {
+        Box(Modifier.weight(1f)) {
+            Column(if (composing) Modifier.clearAndSetSemantics {} else Modifier) {
+                for (source in sources) key(source.id) {
+                    RowFailure(source.sessions?.rowActions)
+                }
+                if (search == null) FilterChips(sources, filter, actions.filter)
+                notice()
+                if (opening) SlimText("Opening the session…")
+                Box(Modifier.weight(1f).testTag("home").endsAboveUndo()) {
+                    if (list.all.isEmpty() && archived.isEmpty() && inside.isEmpty()) {
+                        if (words.isEmpty() || further.done(words))
+                            HomeEmpty(shown, filter, words, actions)
+                        if (words.isNotEmpty()) Column { SearchNotes(further.notes) }
+                    } else
+                        LazyColumn(
+                            Modifier.fillMaxSize().testTag("sessions").refreshes(actions.refresh),
+                            state = view.listState,
+                            contentPadding = PaddingValues(top = 8.dp, bottom = 12.dp),
+                        ) {
+                            fun rows(rows: List<HomeRow>) =
+                                items(rows, { it.key }, { "session" }) { row ->
+                                    val source = byId.getValue(row.connection)
+                                    SessionItem(
+                                        row.row,
+                                        source,
+                                        now,
+                                        selected == row.key,
+                                        several,
+                                        { session, to ->
+                                            actions.openPlace(source.id, session, to)
+                                        },
+                                        swipes = swipes,
+                                        starter = row.starter,
+                                    ) {
+                                        actions.open(source.id, it, null)
+                                    }
+                                }
+                            fun group(title: String, rows: List<HomeRow>) {
+                                if (rows.isEmpty()) return
+                                item(contentType = "section") { SectionHeading(title) }
+                                rows(rows)
+                            }
+                            fun folded(
+                                title: String,
+                                tag: String,
+                                rows: List<HomeRow>,
+                                open: Boolean,
+                                toggle: () -> Unit,
+                            ) {
+                                if (rows.isEmpty()) return
+                                item(contentType = "fold") {
+                                    FoldedHeading(title, rows.size, open, tag, toggle)
+                                }
+                                if (open) rows(rows)
+                            }
+                            if (words.isNotEmpty()) {
+                                group("Titles", list.all + archived)
+                                if (inside.isNotEmpty())
+                                    item(contentType = "section") {
+                                        SectionHeading("In the conversation")
+                                    }
+                                items(inside, { it.key }, { "session" }) { found ->
+                                    val source = byId.getValue(found.home.connection)
+                                    SessionItem(
+                                        found.home.row,
+                                        source,
+                                        now,
+                                        false,
+                                        several,
+                                        { session, to ->
+                                            actions.openPlace(source.id, session, to)
+                                        },
+                                        found.place,
+                                        swipes,
+                                    ) {
+                                        actions.open(source.id, it, found.place)
+                                    }
+                                }
+                                item(contentType = "notes") {
+                                    Column { SearchNotes(further.notes) }
+                                }
+                            } else if (search != null) rows(list.all)
+                            else {
+                                group("Needs you", list.waiting)
+                                if (filter.project != null) {
+                                    group("Recent", list.recent + list.earlier)
+                                    group("Snoozed", list.snoozed)
+                                } else {
+                                    group("Recent", list.recent)
+                                    val open = view.earlier ?: onlyEarlier
+                                    folded("Earlier", "earlier", list.earlier, open) {
+                                        view.earlier = !open
+                                    }
+                                    folded("Snoozed", "snoozed", list.snoozed, view.snoozed) {
+                                        view.snoozed = !view.snoozed
+                                    }
+                                }
+                            }
+                        }
+                    SessionAnnouncements(list, view.listState, selected)
+                }
+                NotUpToDate(shown)
+            }
+            if (start != null)
+                Shade(composing) {
+                    focus.clearFocus()
+                    start.toggle(false)
+                }
+        }
+    }
+}
+
+/** The list holds on to its first visible row, which would hide one that comes above it. */
+@Composable
+private fun StayAtTop(state: LazyListState, first: String?) {
+    SideEffect(state, first) {
+        Snapshot.withoutReadObservation {
+            if (state.firstVisibleItemIndex == 0 && state.firstVisibleItemScrollOffset == 0)
+                state.requestScrollToItem(0)
+        }
+    }
+}
+
+@Composable
+private fun NotUpToDate(sources: List<HomeSource>) {
+    val last = sources.filter { it.last }
+    if (last.isEmpty()) return
+    val answered = sources.any { it.directory.cursor != null }
+    val names = if (answered) " · " + last.joinToString { it.name } else ""
+    SlimText("Not up to date$names")
+}
+
+@Composable
+private fun SlimText(text: String) {
+    Text(
+        text,
+        Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+/**
+ * Fades what stands behind the open message box out toward it. The box closes when the person taps
+ * there.
+ */
+@Composable
+private fun Shade(shown: Boolean, close: () -> Unit) {
+    val alpha by animateFloatAsState(if (shown) 1f else 0f)
+    val color = MaterialTheme.colorScheme.surfaceBright
+    Box(
+        Modifier.fillMaxSize()
+            .drawBehind {
+                drawRect(
+                    Brush.verticalGradient(
+                        0f to color.copy(alpha = LIGHTEST_SHADE),
+                        SHADE_END to color,
+                    ),
+                    alpha = alpha,
+                )
+            }
+            .then(
+                if (shown)
+                    Modifier.testTag("shade").pointerInput(Unit) {
+                        detectTapGestures { close() }
+                    }
+                else Modifier
+            )
+    )
+}
+
+private const val LIGHTEST_SHADE = 0.1f
+private const val SHADE_END = 0.95f
+
+@Composable
+private fun FilterChips(
+    sources: List<HomeSource>,
+    filter: HomeFilter,
+    change: (HomeFilter) -> Unit,
+) {
+    if (!filter.active) return
+    Row(
+        Modifier.fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(start = 16.dp, top = 8.dp, end = 16.dp),
+        Arrangement.spacedBy(8.dp),
+    ) {
+        val source = sources.find { it.id == filter.connection }
+        if (source != null)
+            Chip(
+                source.name,
+                "chip-connection",
+                icon = { ConnectionIcon(source.icon) },
+                removes = true,
+            ) {
+                change(filter.copy(connection = null, project = null))
+            }
+        val project = filter.project?.name(sources)
+        if (project != null)
+            Chip(
+                project,
+                "chip-project",
+                icon = {
+                    Icon(LineIcons.folder, contentDescription = null, Modifier.size(14.dp))
+                },
+                removes = true,
+            ) {
+                change(filter.copy(project = null))
+            }
+    }
+}
+
+private fun ProjectFilter.name(sources: List<HomeSource>) =
+    sources.find { it.id in places }?.let { it.directory.projectList(places[it.id]).chosen.name }
+
+@Composable
+private fun HomeEmpty(
+    sources: List<HomeSource>,
+    filter: HomeFilter,
+    search: String,
+    actions: HomeActions,
+) {
+    val known = sources.filter { it.directory.cursor != null }
+    val project = filter.project?.name(sources)
+    val withoutProjects =
+        known.size == sources.size && known.all { it.directory.projects().isEmpty() }
+    Column(
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        when {
+            search.isNotEmpty() ->
+                Quiet(
+                    LineIcons.search,
+                    "Nothing has “$search” in it" +
+                        if (filter.active) " with this filter." else ".",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            project != null -> Quiet(LineIcons.messagesSquare, "No sessions in $project.")
+            known.isEmpty() && sources.any { it.installs } -> Unit
+            known.isEmpty() ->
+                if (sources.none { it.trouble != null || it.state is MachineState.NotInstalled })
+                    Quiet(LineIcons.refreshCw, "Connecting…")
+                else {
+                    Quiet(
+                        LineIcons.messagesSquare,
+                        "Sessions appear here when a connection works.",
+                    )
+                    val first = sources.first {
+                        it.trouble != null || it.state is MachineState.NotInstalled
+                    }
+                    Action("Open ${first.name}", "home-connection", look = Look.FILLED) {
+                        actions.openConnection(first.id)
+                    }
+                }
+            withoutProjects -> {
+                val source = known.first()
+                Quiet(
+                    LineIcons.folder,
+                    "Add a folder on ${source.name} to start a session.",
+                )
+                Action("Add a folder", "first-project", look = Look.FILLED) {
+                    actions.addProject(source.id)
+                }
+            }
+            else -> Quiet(LineIcons.messagesSquare, "No sessions yet. Start one below.")
+        }
+    }
+}
+
+@Composable
+internal fun StartScreen(add: () -> Unit, scan: () -> Unit) {
+    Column(
+        Modifier.fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(32.dp)
+            .testTag("start-screen"),
+        Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+        Alignment.CenterHorizontally,
+    ) {
+        AppArt(120.dp)
+        Text(
+            "Welcome to Whaleshark",
+            style = pageTitle.copy(fontSize = 26.sp, lineHeight = 32.sp),
+            textAlign = TextAlign.Center,
+        )
+        Text(
+            "Connect this phone to the computer your agents run on, to follow and steer their sessions from here.",
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+        )
+        Action(
+            "Add a connection",
+            "add",
+            look = Look.FILLED,
+            icon = LineIcons.plus,
+            modifier = Modifier.widthIn(min = 240.dp),
+            onClick = add,
+        )
+        Action(
+            "Scan a code",
+            "start-scan",
+            icon = LineIcons.scanLine,
+            modifier = Modifier.widthIn(min = 240.dp),
+            onClick = scan,
+        )
+    }
+}
+
+@Composable
+private fun SessionAnnouncements(
+    list: HomeList,
+    state: LazyListState,
+    selected: String?,
+) {
+    val conversation by rememberUpdatedState(selected)
+    val host = LocalFloatingPlace.current?.announcements ?: return
+    val current by rememberUpdatedState(list)
+    LaunchedEffect(state, host) {
+        fun HomeList.waits(key: String) =
+            all.find { it.key == key }
+                ?.row
+                ?.session
+                ?.section(0)
+                ?.let {
+                    it == Section.NEEDS_YOU
+                }
+        var previous = current
+        var visible = emptySet<Any>()
+        snapshotFlow { current to state.layoutInfo.visibleItemsInfo.map { it.key } }
+            .collect { (next, keys) ->
+                if (previous !== next)
+                    for (item in next.waiting) {
+                        if (
+                            item.key != conversation &&
+                                item.key in visible &&
+                                next.waits(item.key) == true &&
+                                previous.waits(item.key) == false
+                        )
+                            launch { host.showSnackbar(item.row.announcement) }
+                    }
+                previous = next
+                visible = keys.toSet()
+            }
+    }
+}

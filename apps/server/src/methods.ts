@@ -1,0 +1,1758 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import type { ForwardSocketFactory } from "./forward-socket.ts";
+import { skillsHandlers } from "./skills/handlers.ts";
+import { PortForwards } from "./port-forwards.ts";
+import {
+  errorCode,
+  grownItemsFeature,
+  maxTimelineSubscriptions,
+  newProjectsFolder,
+  type DirectoryChanged,
+  type TimelineChanged,
+  type Entity,
+  type ForwardCarrier,
+  type EventData,
+  type EventName,
+  type MethodName,
+  type ParsedParams,
+  type ProjectTrust,
+  type Result,
+  turnedOffText,
+} from "@whaleshark/protocol";
+import { audioFeature } from "./attachments/older-clients.ts";
+import { keepVariables, leavesOutVariables } from "./older-phones.ts";
+import { freemem, homedir, totalmem, userInfo } from "node:os";
+import type { DatabaseSync } from "node:sqlite";
+import type { AgentAdapter } from "./adapter.ts";
+import { AgentSetups } from "./agent-setup/runs.ts";
+import { AgentChecks } from "./agent-checks.ts";
+import { AgentModels, agentsWithOtherModels } from "./agent-models.ts";
+import { AgentModes, checkAdapterModes } from "./agent-modes.ts";
+import { AgentEnvironments, userShell, type EnvironmentReader } from "./agent-environment.ts";
+import { Attachments, type AttachmentLimits, type WriteBytes } from "./attachments/attachments.ts";
+import { agentRecordsFolder, type AgentProcessRecorder } from "./agent-records.ts";
+import { BrowserShares } from "./browser-shares.ts";
+import type { ClientRequester, Clock, Transfers } from "./connection.ts";
+import { createDictationHandlers, type DictationHandlerOptions } from "./dictation/handlers.ts";
+import type { Directory } from "./directory.ts";
+import { Favorites } from "./favorites.ts";
+import { createReadAloudHandlers, type ReadAloudHandlerOptions } from "./read-aloud/handlers.ts";
+import { Files } from "./files-methods.ts";
+import { allKeys, openCloudKeys } from "./cloud-keys.ts";
+import { Clones } from "./clone.ts";
+import { Folders, type FolderReader } from "./folders.ts";
+import { createProject } from "./new-folder.ts";
+import { PullRequests } from "./pull-requests.ts";
+import { Forges } from "./forge.ts";
+import { forgePullWrites } from "./forge-pull-write.ts";
+import { forgeWrites, toolDestination } from "./forge-write.ts";
+import { Watches } from "./watches.ts";
+import { ForgeLogs } from "./forge-log.ts";
+import { forgeReads } from "./forge-read.ts";
+import { GitHub } from "./forge-github.ts";
+import { gitHubCloneWays } from "./forge-github-clone.ts";
+import { GitHubSignIn } from "./forge-github-sign-in.ts";
+import { GitHubTool, type GitHubToolOptions } from "./forge-github-tool.ts";
+import { SessionMoves } from "./git-move.ts";
+import { join } from "node:path";
+import { Images } from "./images.ts";
+import { listSessionPorts } from "./session-ports.ts";
+import { GitReader } from "./git.ts";
+import { gitRunner } from "./git-run.ts";
+import { GitTargets } from "./git-target.ts";
+import { CommitTexts } from "./commit-text.ts";
+import { GitWriter, GitWriteSlots } from "./git-write.ts";
+import { Guests, type GuestsOptions } from "./guests/index.ts";
+import { wayLauncher } from "./guests/way/launch.ts";
+import { foldersOf } from "./guests/folders.ts";
+import { Hider } from "./guests/hide.ts";
+import { unitLauncher, type Launcher } from "./guests/launch.ts";
+import { AwayStore } from "./computer-links/away-store.ts";
+import { describe } from "./computer-links/describe.ts";
+import { ComputerLinks, type LinkedWork } from "./computer-links/index.ts";
+import { Hub } from "./hub/index.ts";
+import { readServerId, type Machine } from "./machine.ts";
+import { createMcpHandlers } from "./mcp/handlers.ts";
+import { FilePoints } from "./going-back/file-points.ts";
+import { FolderFiles } from "./going-back/folder-files.ts";
+import { PointStore } from "./going-back/store.ts";
+import { workingTrees } from "./going-back/working-tree.ts";
+import { Reading } from "./side-chats/reading.ts";
+import { SideChats } from "./side-chats/side-chats.ts";
+import { SideChatStore } from "./side-chats/store.ts";
+import { sideChatTools } from "./side-chats/tools.ts";
+import { MethodError } from "./method-error.ts";
+import { Missions } from "./missions/missions.ts";
+import { notificationHandlers } from "./notifications/handlers.ts";
+import { ProjectBringer } from "./bring-project.ts";
+import { SharedProjects } from "./shared-projects.ts";
+import { projectRepositories } from "./project-repositories.ts";
+import { ProjectIcons } from "./project-icons.ts";
+import { clientProject, Projects } from "./projects.ts";
+import { Recordings } from "./recordings/recordings.ts";
+import { ProjectRemovals } from "./project-removal.ts";
+import { RawLog } from "./raw-log.ts";
+import { genAi } from "./record/genai.ts";
+import { known, record, type Attributes } from "./record/index.ts";
+import { recordHandlers } from "./record/handlers.ts";
+import { RecordReceiver } from "./record/receiver.ts";
+import { activeSender, maxQueued, Sessions } from "./sessions.ts";
+import { heldWorktreeNames } from "./session-store.ts";
+import { SessionStore } from "./session-store.ts";
+import { SessionWorktrees } from "./session-worktrees.ts";
+import { WorktreeCleanup } from "./worktree-cleanup.ts";
+import { CleanupChecks } from "./cleanup-check.ts";
+import { scheduled } from "./schedules/delivery.ts";
+import { Schedules } from "./schedules/schedules.ts";
+import { SavedSettings } from "./saved-settings/index.ts";
+import { Settings } from "./settings.ts";
+import { TitleService } from "./title-api.ts";
+import { Underway } from "./underway.ts";
+import { agentVariableOwners, projectVariableOwners, Variables } from "./variables.ts";
+import { otherComputers } from "./other-computers/index.ts";
+import { ownNetwork } from "./phones/addresses.ts";
+import { phoneHandlers } from "./phones/handlers.ts";
+import type { PhonesOptions } from "./phones/phones.ts";
+import { planForClient } from "./usage/plan-for-client.ts";
+import { PlanLimits } from "./usage/limits.ts";
+import { usageReport } from "./usage/report.ts";
+import { NativeHistory } from "./usage/native.ts";
+import { projectPlaces } from "./project-places.ts";
+import { holdsSomethingToTrust } from "./to-trust.ts";
+import { systemFiles } from "./files-system.ts";
+import { VisualChecks } from "./visual-checks.ts";
+import { worktreeFolder, Worktrees } from "./worktrees.ts";
+import { windowsHomes } from "./wsl.ts";
+import { WorktreePresence, type PresenceFiles } from "./worktree-presence.ts";
+import { createBuildHandlers } from "./builds/handlers.ts";
+import { createProofHandlers } from "./proofs/handlers.ts";
+import { createDeviceHandlers } from "./devices/handlers.ts";
+import { AgentDevices } from "./devices/agent-devices.ts";
+import { Android } from "./devices/android.ts";
+import { DeviceNotes } from "./devices/device-notes.ts";
+import { Devices, type DevicesOptions } from "./devices/devices.ts";
+import type { DevicePlatform } from "./devices/platform.ts";
+import { Screenshots } from "./devices/screenshots.ts";
+import { findVideoProgram } from "./devices/video-program.ts";
+import { createTerminalHandlers } from "./terminals/handlers.ts";
+import { hostLaunch, unitStarter } from "./terminals/launch.ts";
+import { archivedSessionCount } from "./session-store.ts";
+import { Awake } from "./awake/awake.ts";
+import type { SleepBlock } from "./awake/sleep-block.ts";
+import { TerminalJobs } from "./terminals/jobs.ts";
+import { Terminals } from "./terminals/terminals.ts";
+import { ConversationSearch } from "./search/search.ts";
+import { systemSessionClock, type SessionClock } from "./timeline.ts";
+import type { ToolEntry } from "./tools/catalogue.ts";
+import type { Conversation, ConversationMethods } from "./tools/session-tools.ts";
+import type { ToolsEndpoint } from "./tools/endpoint.ts";
+import { catalogueOf } from "./tools/find-tools.ts";
+
+export interface Call {
+  requester?: ClientRequester;
+  features?: readonly string[];
+  /** The `app.name` of the client's hello. */
+  app?: string;
+  /** Sends an event to the client, as long as the connection is open. */
+  sendEvent<N extends EventName>(name: N, data: EventData<N>): void;
+  /**
+   * Keeps a subscription to a stream for this connection. It ends the connection's earlier
+   * subscription to the same stream, and is ended when the connection ends, or at once when this
+   * call's reply cannot be sent. A handler whose subscription sends events is synchronous, so that
+   * its reply is written before any event the subscription sends.
+   */
+  subscribe(stream: string, unsubscribe: () => void): void;
+  /** Ends the connection's subscription to a stream, if it has one. */
+  unsubscribe(stream: string): void;
+  subscriptions(): readonly string[];
+  /** The connection's data transfers, the same object for every call on it. */
+  transfers: Transfers;
+  /** The id of the phone whose connection this is. */
+  phone?: string;
+  /** What the record says of the client. */
+  client?: Attributes;
+  /** Runs `callback` right after this call's reply is written, and never if it is not. */
+  afterReply(callback: () => void): void;
+}
+
+export type Handlers = {
+  connected?: (
+    peer: Pick<Call, "transfers" | "sendEvent" | "requester" | "app" | "phone"> & {
+      forwards?: (open: NonNullable<ForwardCarrier["onOpen"]>) => void;
+    },
+  ) => () => void;
+  /**
+   * Names the phone of a connection. Undefined when the phone may not connect, else what to call
+   * when the connection ended.
+   */
+  phoneConnected?: (id: string, cut: () => void) => (() => void) | undefined;
+} & {
+  [M in MethodName]: (params: ParsedParams<M>, call: Call) => Result<M> | Promise<Result<M>>;
+};
+
+export interface ServerParts {
+  directory: Directory;
+  db: DatabaseSync;
+  /** The data folder, by its real path. */
+  dataDir: string;
+  /** The home folder, as the operating system gives it to the server process. */
+  home: string;
+  /** The user the server runs as. */
+  uid: number;
+  log: (line: string) => void;
+  /**
+   * Registers work to finish when the server stops, after its connections closed and before its
+   * database closes. The server waits for it, within its time to stop.
+   */
+  onStop: (close: () => Promise<void>) => void;
+  /**
+   * Escalates an error found outside a method, such as a database that cannot be written while a
+   * turn runs: the server logs it and exits with the code it calls for.
+   */
+  fail: (error: unknown) => void;
+  processes: AgentProcessRecorder;
+  /** Must already be listening. */
+  tools: Pick<ToolsEndpoint, "serve" | "containsToken" | "url">;
+  /** Not started: the handlers start it before they put anything else in the directory. */
+  machine: Pick<
+    Machine,
+    "start" | "setArchivedSessions" | "setDisplay" | "setAwakeProblem" | "shown" | "follow"
+  >;
+}
+
+export interface HandlerOptions {
+  forwardSocket?: ForwardSocketFactory;
+  maxProjects: number;
+  /** Where a listing reads folders. The file system unless a test gives a fake. */
+  reader?: FolderReader;
+  /** The clock that times a listing. The system's unless a test gives a fake. */
+  clock?: Clock;
+  adapters: readonly AgentAdapter[];
+  maxSessions: number;
+  /** The production limit when absent. */
+  maxQueued?: number;
+  /** What stands in for the links to other computers in a test. */
+  linkedWork?: (work: LinkedWork) => Pick<ComputerLinks, "computers" | "awaySessions">;
+  /** The clock of the sessions. The system's unless a test gives a fake. */
+  sessionClock?: SessionClock;
+  idleCloseMs: number;
+  checkCacheMs: number;
+  environment: EnvironmentReader;
+  /** Where GitHub's tool comes from. Without it the server uses only a `gh` that is there. */
+  gitHubTool?: Pick<GitHubToolOptions, "release" | "source">;
+  dictation: DictationHandlerOptions;
+  readAloud?: ReadAloudHandlerOptions;
+  /**
+   * Whether the server may start its terminal host and the scripts of automations as user units
+   * when it runs under the service manager.
+   */
+  serviceManager?: boolean;
+  /** Excludes `find_tools`. An entry that breaks a catalogue rule fails the start. */
+  tools: readonly ToolEntry[];
+  attachments?: { limits?: AttachmentLimits; write?: WriteBytes };
+  presenceFiles?: PresenceFiles;
+  /** The server leaves the computer's sleep alone when absent. */
+  sleepBlock?: (clock: SessionClock) => SleepBlock;
+  /** Where phones are let in. Without it the server lets none in, and touches no SSH file. */
+  phones?: Pick<PhonesOptions, "home" | "program" | "ssh" | "user">;
+  /** How the program that serves guests is started. Under the service manager when absent. */
+  guestLauncher?: Launcher;
+  /** The devices that the server shows. The Android ones of this computer unless a test gives a fake. */
+  devices?: DevicePlatform;
+  /** The memory for emulators. That of this computer unless a test gives its own. */
+  memory?: DevicesOptions["memory"];
+  /** The same for the program that lets guests in from outside. */
+  guestsOutside?: GuestsOptions["outside"];
+}
+
+export function createProjectHandlers(
+  parts: ServerParts,
+  options: Pick<HandlerOptions, "maxProjects" | "reader" | "clock"> & {
+    defaultTrust: () => ProjectTrust;
+    worktreeFolder?: () => string;
+    projectsFolder?: () => string;
+  },
+): {
+  projects: Projects;
+  folders: Folders;
+  handlers: Pick<Handlers, "folders.list" | "folders.repositories">;
+} {
+  const projects = new Projects({
+    db: parts.db,
+    directory: parts.directory,
+    log: parts.log,
+    limit: options.maxProjects,
+    defaultTrust: options.defaultTrust,
+  });
+  const folders = new Folders({
+    home: parts.home,
+    dataDir: parts.dataDir,
+    projectAt: (path) => projects.at(path)?.id,
+    ...(options.worktreeFolder ? { worktreeFolder: options.worktreeFolder } : {}),
+    ...(options.projectsFolder ? { projectsFolder: options.projectsFolder } : {}),
+    ...(options.reader ? { reader: options.reader } : {}),
+    ...(options.clock ? { clock: options.clock } : {}),
+    windowsHomes: windowsHomes(),
+  });
+  return {
+    projects,
+    folders,
+    handlers: {
+      "folders.list": (params) => folders.list(params),
+      "folders.repositories": (params) => folders.repositories(params),
+    },
+  };
+}
+
+type ConversationHandlers = {
+  "agents.list": ConversationMethods["agents"];
+  "agents.models": ConversationMethods["models"];
+  "sessions.start": ConversationMethods["start"];
+  "sessions.send": ConversationMethods["send"];
+  "sessions.rename": ConversationMethods["rename"];
+  "sessions.pin": ConversationMethods["pin"];
+  "sessions.snooze": ConversationMethods["snooze"];
+  "sessions.archive": ConversationMethods["archive"];
+  "sessions.setModel": ConversationMethods["setModel"];
+  "sessions.queue": ConversationMethods["queue"];
+  "sessions.unqueue": ConversationMethods["unqueue"];
+  "sessions.stop": ConversationMethods["stop"];
+  "sessions.answer": ConversationMethods["answer"];
+};
+
+export function createHandlers(parts: ServerParts, options: HandlerOptions): Handlers {
+  const underway = new Underway();
+  const handlers: Handlers & ConversationHandlers = underway.count(
+    serverHandlers(parts, options, () => handlers, underway),
+  );
+  return handlers;
+}
+
+function keepAwake(
+  { directory, machine, log }: ServerParts,
+  clock: SessionClock,
+  settings: Settings,
+  sleepBlock: (clock: SessionClock) => SleepBlock,
+): Awake {
+  const awake = new Awake({
+    block: () => sleepBlock(clock),
+    enabled: () => settings.values.keepAwake ?? true,
+    report: (problem) => machine.setAwakeProblem(problem),
+    clock,
+    log,
+  });
+  awake.observe(directory);
+  return awake;
+}
+
+function serverHandlers(
+  parts: ServerParts,
+  options: HandlerOptions,
+  conversation: () => ConversationHandlers,
+  underway: Underway,
+): Handlers & ConversationHandlers {
+  parts.machine.start(archivedSessionCount(parts.db), readServerId(parts.db));
+  checkAdapterModes(options.adapters);
+  const modes = new AgentModes(options.adapters, parts.log);
+  const titleApi: TitleService = new TitleService(
+    parts.dataDir,
+    parts.log,
+    () => settings.values.titleApi,
+  );
+  const saved = new SavedSettings(parts.db, () => sessionClock.now());
+  const settings = new Settings({
+    saved,
+    removeTitleKey: () => titleApi.removeKey(),
+    adapters: options.adapters,
+    containsToken: (text) => parts.tools.containsToken(text),
+    db: parts.db,
+    directory: parts.directory,
+    log: parts.log,
+    changed(params, before) {
+      if (params.allowPortForwardStreams === false) forwards.cancel();
+      if (params.worktreeSweep !== undefined) cleanup.settingsChanged();
+      if (params.continueAfterLimit === false) sessions.cancelContinues();
+      if (params.promptSuggestions === false) sessions.withdrawSuggestions();
+      if (params.keepAwake !== undefined) awake?.update();
+      if (params.keepRecord !== undefined) record.keep(params.keepRecord);
+      parts.machine.setDisplay({ name: params.displayName, icon: params.displayIcon });
+      if (params.agentPreferences !== undefined) {
+        variables.prune();
+        const added = agentsWithOtherModels(before.agentPreferences, params.agentPreferences);
+        for (const agent of variables.changed()) {
+          added.delete(agent);
+          recheck(agent);
+          reopenAgentSessions(agent);
+        }
+        for (const agent of added) setups.modelsChanged(agent);
+      }
+    },
+  });
+  const variables = new Variables({
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    log: parts.log,
+    owners: agentVariableOwners(settings),
+  });
+  const favorites = new Favorites({
+    saved,
+    now: () => sessionClock.now(),
+    containsToken: (text) => parts.tools.containsToken(text),
+    db: parts.db,
+    directory: parts.directory,
+    log: parts.log,
+  });
+  const projectsFolder = () => settings.values.projectsFolder ?? newProjectsFolder;
+  const { projects, folders, handlers } = createProjectHandlers(parts, {
+    ...options,
+    defaultTrust: () => settings.values.defaultProjectTrust,
+    worktreeFolder: () => worktreeFolder(settings.values.worktreeFolder, parts.dataDir),
+    projectsFolder,
+  });
+  const projectVariables = new Variables({
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    log: parts.log,
+    owners: projectVariableOwners(projects),
+  });
+  function reopenAgentSessions(agent: string) {
+    sessions.reopenAgents(
+      (record) => record.agent === agent,
+      "the environment variables of its agent changed",
+    );
+    sideChats?.reopen((record) => record.agent === agent);
+  }
+  function reopenProjectSessions(project: string) {
+    sessions.reopenAgents(
+      (record) => record.project === project,
+      "the environment variables of its project changed",
+    );
+    sideChats?.reopen((record) => record.project === project);
+  }
+  const projectIcons = new ProjectIcons({
+    projects,
+    dataDir: parts.dataDir,
+    clock: options.sessionClock ?? systemSessionClock,
+  });
+  const rawLog = new RawLog({ dataDir: parts.dataDir, uid: parts.uid, log: parts.log });
+  const sessionClock = options.sessionClock ?? systemSessionClock;
+  const hub = new Hub({
+    id: readServerId(parts.db),
+    db: parts.db,
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    directory: parts.directory,
+    saved,
+    clock: sessionClock,
+    log: parts.log,
+    shown: () => parts.machine.shown,
+    displayName: () => settings.values.displayName,
+    automationName: (id) => schedules.name(id),
+    account: options.phones,
+    notify: (notice) => notifications.say(notice),
+  });
+  parts.onStop(() => hub.stop());
+  const notifications = notificationHandlers(
+    parts.directory,
+    sessionClock,
+    parts.log,
+    (notice) => hub.made(notice),
+    (session) => sessions.restsAfterOwnTurn(session),
+  );
+  const { sleepBlock } = options;
+  const awake = sleepBlock && keepAwake(parts, sessionClock, settings, sleepBlock);
+  const gitHubTool =
+    options.gitHubTool &&
+    new GitHubTool({
+      ...options.gitHubTool,
+      dataDir: parts.dataDir,
+      clock: sessionClock,
+      log: parts.log,
+    });
+  if (gitHubTool) parts.onStop(async () => gitHubTool.shutdown());
+  const environments = new AgentEnvironments({
+    programs: gitHubTool?.folder,
+    read: options.environment,
+    fallback: () => process.env,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const readVariables = (agent: string) => variables.values(agent);
+  const checks = new AgentChecks({
+    adapters: options.adapters,
+    modes,
+    environment: () => environments.get(),
+    variables: readVariables,
+    cacheMs: options.checkCacheMs,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const limits = new PlanLimits({
+    adapters: options.adapters,
+    check: (adapter) => checks.get(adapter),
+    environment: () => environments.get(),
+    variables: readVariables,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const models = new AgentModels({
+    check: (adapter) => checks.get(adapter),
+    environment: () => environments.get(),
+    variables: readVariables,
+    clock: sessionClock,
+    log: parts.log,
+    added: (agent) => settings.values.agentPreferences?.[agent]?.added ?? [],
+    noModels: (agent) => checks.saw(agent, "signed-out"),
+  });
+  function recheck(agent: string) {
+    checks.forget(agent);
+    models.forget(agent);
+    setups.modelsChanged(agent);
+  }
+  function refuseTurnedOff(agent: string) {
+    if (settings.values.agentPreferences?.[agent]?.off === true)
+      throw new MethodError(errorCode.agentUnavailable, turnedOffText);
+  }
+  const attachments = new Attachments({
+    db: parts.db,
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    log: parts.log,
+    clock: sessionClock,
+    fail: parts.fail,
+    ...options.attachments,
+  });
+  const toolConversation = (): Conversation => ({
+    ...sessions.conversation(),
+    computers: linkedWork.computers,
+    schedules,
+    missions,
+    projects,
+    agents: conversation()["agents.list"],
+    models: conversation()["agents.models"],
+    start: conversation()["sessions.start"],
+    send: conversation()["sessions.send"],
+    attachments,
+    rename: conversation()["sessions.rename"],
+    pin: conversation()["sessions.pin"],
+    snooze: conversation()["sessions.snooze"],
+    archive: conversation()["sessions.archive"],
+    setModel: conversation()["sessions.setModel"],
+    queue: conversation()["sessions.queue"],
+    unqueue: conversation()["sessions.unqueue"],
+    stop: conversation()["sessions.stop"],
+    answer: conversation()["sessions.answer"],
+    readSettings: (from, names) => settings.read(sessions.settingsScrub(from), names),
+    updateSettings: (from, values) => settings.update(sessions.settingsCaller(from), values),
+  });
+  const sessionTools = parts.tools.serve({
+    catalogue: catalogueOf(options.tools),
+    browser: () => browser,
+    visuals: () => visuals,
+    forge: () => toolForge,
+    conversation: () => toolConversation(),
+    terminals: () => terminals,
+    devices: () => agentDevices,
+    screenshots: () => screenshots,
+    recordings: () => recordings,
+    sessions: () => sessions,
+    clock: sessionClock,
+  });
+  let sideChats: SideChats | undefined;
+  let folderFiles: FolderFiles | undefined;
+  const sessions: Sessions = new Sessions({
+    moves: {
+      preflight: (project, signal, started) => moves.preflight(project, signal, started),
+      run: (params) => sessionWorktrees.move(params),
+    },
+    limits,
+    limitSettings: () => settings.values,
+    computerName: () => parts.machine.shown.name,
+    titleWriter: () => settings.values.titleWriter,
+    titleApi,
+    writerChecks: checks,
+    answerScope: () => settings.values.agentAnswerScope,
+    subagentSettings: () => settings.values,
+    promptSuggestions: () => settings.values.promptSuggestions ?? true,
+    turnEnded: (session) => {
+      pullRequests.after(session, "turn");
+      recordings.turnEnded(session);
+    },
+    signInSeen: (agent, seen) => checks.saw(agent, seen),
+    tools: sessionTools,
+    prepareTools: () => hub.prepareMcp(),
+    db: parts.db,
+    directory: parts.directory,
+    adapters: options.adapters,
+    limit: options.maxSessions,
+    projects,
+    holdsSomethingToTrust: (folder) => holdsSomethingToTrust(folder, parts.home),
+    modes,
+    defaultMode: () => settings.values.defaultPermissionMode,
+    log: parts.log,
+    rawLog,
+    environment: () => environments.get(),
+    variables: readVariables,
+    projectVariables: (project) => projectVariables.values(project),
+    fail: parts.fail,
+    processes: parts.processes,
+    idleCloseMs: options.idleCloseMs,
+    maxQueued: options.maxQueued ?? maxQueued,
+    models,
+    clock: sessionClock,
+    attachments,
+    folderFiles: () => folderFiles,
+    pages: {
+      dataDir: parts.dataDir,
+      uid: parts.uid,
+      readPage: (id, path, signal) => files.readPage(id, path, signal),
+      readBuild: (id, path, signal, keep) => files.readBuild(id, path, signal, keep),
+      readPicture: (id, path, signal) => files.readPicture(id, path, signal),
+    },
+    archivedCount: (count) => parts.machine.setArchivedSessions(count),
+    shared: (id) => guests?.shared(id),
+    away: {
+      caller: (id) => linkedWork.awaySessions.caller(id),
+      running: (starter) => linkedWork.awaySessions.running(starter),
+    },
+    mission: (id, parent) => missions.of(id, parent),
+    brief: (id) => missions.brief(id),
+    archived: (id) => {
+      browser.withdraw(id);
+      forwards.cancel(id);
+      sideChats?.forget(id);
+    },
+    agentChanged: (id) => browser.withdraw(id),
+    modeChanged: (id) => browser.withdrawControl(id),
+    jobSecretGiven: (id) => jobs.secretGiven(id),
+    archiveJobs: (id) => jobs.archive(id),
+    closeTerminals: async (id, removal) => {
+      await Promise.all([
+        closeSessionTerminals(terminals, id, parts.log, removal),
+        sideChats?.closeSession(id),
+      ]);
+    },
+    presence: new WorktreePresence({
+      clock: sessionClock,
+      log: parts.log,
+      ...(options.presenceFiles ? { files: options.presenceFiles } : {}),
+    }),
+  });
+  let guests: Guests | undefined;
+  const browser = new BrowserShares(sessions, sessionClock);
+  const visuals = new VisualChecks(sessionClock);
+  const forwards = new PortForwards({
+    sessions,
+    clock: sessionClock,
+    allowed: () => settings.values.allowPortForwardStreams === true,
+    socket: options.forwardSocket,
+    fail: parts.fail,
+  });
+  const runGit = gitRunner({ environment: () => environments.get(), clock: sessionClock });
+  const gitHub = new GitHub({
+    tool: gitHubTool,
+    environment: () => environments.get(),
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const cloneWays = gitHubCloneWays(gitHub, () => forges.request());
+  const clones = new Clones({
+    ways: cloneWays,
+    projects,
+    folders,
+    runGit,
+    clock: sessionClock,
+    processes: parts.processes,
+    dataDir: parts.dataDir,
+    log: parts.log,
+  });
+  parts.onStop(() => clones.stop());
+  const shared = new SharedProjects({
+    projects,
+    saved,
+    db: parts.db,
+    runGit,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const bringer = new ProjectBringer({
+    home: parts.home,
+    db: parts.db,
+    projects,
+    shared,
+    folders,
+    projectsFolder,
+    clones,
+    gitHub: cloneWays,
+    runGit,
+    clock: sessionClock,
+  });
+  const gitTargets = new GitTargets({
+    db: parts.db,
+    projects,
+    removal: (session) => sessions.whenRemoved(session),
+  });
+  const pointsGit = gitRunner({ environment: () => environments.get(), clock: sessionClock });
+  folderFiles = new FolderFiles({
+    points: new FilePoints({ git: pointsGit, clock: sessionClock, dataDir: parts.dataDir }),
+    store: new PointStore(parts.db),
+    clock: sessionClock,
+    folder: workingTrees({
+      git: pointsGit,
+      targets: gitTargets,
+      clock: sessionClock,
+      trusted: (session) => sessions.isOfTrustedProject(session),
+    }),
+    log: parts.log,
+  });
+  folderFiles.start();
+  parts.onStop(() => folderFiles?.close());
+  const forges = new Forges({
+    forges: [gitHub],
+    notOnForge: "This repository's remote is not on GitHub.",
+    targets: gitTargets,
+    runGit,
+    clock: sessionClock,
+  });
+  const logs = new ForgeLogs(forges, sessionClock, parts.dataDir, parts.uid);
+  const reads = { ...forgeReads(forges, parts.db), ...logs.handlers };
+  const gitSlots = new GitWriteSlots();
+  const git = new GitReader({
+    runGit,
+    clock: sessionClock,
+    targets: gitTargets,
+    log: parts.log,
+  });
+  const gitWriter = new GitWriter({
+    runGit,
+    clock: sessionClock,
+    targets: gitTargets,
+    slots: gitSlots,
+    log: parts.log,
+    branchNaming: () => settings.values,
+  });
+  const commitTexts = new CommitTexts({
+    dataDir: parts.dataDir,
+    sessions,
+    forges,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const pullRequests = new PullRequests({
+    dataDir: parts.dataDir,
+    sessions,
+    forges,
+    writer: gitWriter,
+    slots: gitSlots,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  sessions.onStartedFrom = (session) => pullRequests.after(session, "turn");
+  const writes = forgeWrites(forges);
+  const pullWrites = forgePullWrites(forges, parts.db, pullRequests);
+  const watches = new Watches({
+    db: parts.db,
+    sessions,
+    forges,
+    logs,
+    pullRequests,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  const toolForge = {
+    watches,
+    ...reads,
+    ...writes,
+    ...pullWrites,
+    destination: (session: string, signal: AbortSignal) => toolDestination(forges, session, signal),
+    link: pullRequests.linkFromTool.bind(pullRequests),
+    unlink: pullRequests.unlinkFromTool.bind(pullRequests),
+    linkIssue: pullRequests.linkIssueFromTool.bind(pullRequests),
+    create: pullRequests.createFromTool.bind(pullRequests),
+  };
+  const worktrees = new Worktrees({
+    runGit,
+    clock: sessionClock,
+    targets: gitTargets,
+    slots: gitSlots,
+    files: systemFiles,
+    projects,
+    settings: () => settings.values,
+    held: heldWorktreeNames(parts.db),
+    dataDir: parts.dataDir,
+    log: parts.log,
+  });
+  const files = new Files({
+    dataDir: parts.dataDir,
+    folder: (target) => gitTargets.workingFolder(target),
+    runGit,
+    clock: sessionClock,
+    log: parts.log,
+  });
+  const reading = new Reading({ files, git });
+  const sideChatCatalogue = sideChatTools(
+    () => reading,
+    (chat) => chats.sessionOf(chat),
+  );
+  const chats = new SideChats({
+    store: new SideChatStore(parts.db),
+    epoch: parts.directory.epoch,
+    adapters: options.adapters,
+    source: (session) => sessions.sideChatSource(session),
+    usage: sessions.usage,
+    tools: parts.tools.serve({
+      catalogue: sideChatCatalogue,
+      sessions: () => sessions,
+      clock: sessionClock,
+    }),
+    toolNames: new Set(sideChatCatalogue.entries.keys()),
+    environment: () => environments.get(),
+    variables: readVariables,
+    projectVariables: (project) => projectVariables.values(project),
+    processes: parts.processes,
+    rawLog,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  sideChats = chats;
+  const images = new Images({
+    attachments,
+    files,
+    git,
+    items: new SessionStore(parts.db),
+    proofs: sessions.proofs,
+  });
+  const moves = new SessionMoves({
+    db: parts.db,
+    sessions,
+    worktrees,
+    targets: gitTargets,
+    runGit,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+    dataDir: parts.dataDir,
+  });
+  const sessionWorktrees = new SessionWorktrees({
+    moves,
+    recovered: () => {
+      schedules.resumeMoves(true);
+      cleanup.start();
+    },
+    db: parts.db,
+    sessions,
+    worktrees,
+    files,
+    settings: () => settings.values,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  const shell = () => userShell(process.env, () => userInfo().shell ?? undefined);
+  const terminals = new Terminals({
+    dataDir: parts.dataDir,
+    log: parts.log,
+    clock: sessionClock,
+    checkCreate: (session, job) => sessions.checkTerminalCreation(session, job),
+    folder: (target) => gitTargets.folder(target),
+    environment: () => environments.get(),
+    shell,
+    launch: () =>
+      hostLaunch({
+        serviceManager: options.serviceManager ?? false,
+        env: process.env,
+        dataDir: parts.dataDir,
+        nodePath: process.execPath,
+      }),
+  });
+  const notes = new DeviceNotes(parts.dataDir, parts.log);
+  const devices = new Devices({
+    notes,
+    memory:
+      options.memory ??
+      (() => ({
+        total: totalmem(),
+        free: process.platform === "linux" ? freemem() : undefined,
+      })),
+    isWorking: (session) => sessions.turnRunning(session),
+    clock: sessionClock,
+    log: parts.log,
+    platform:
+      options.devices ??
+      new Android({
+        environment: () => environments.get(),
+        home: homedir(),
+        clock: sessionClock,
+        log: parts.log,
+        videoProgram: findVideoProgram(),
+        notes,
+        ownAvds: join(parts.dataDir, "emulators"),
+        ownTools: join(parts.dataDir, "android"),
+      }),
+  });
+  const agentDevices = new AgentDevices({
+    devices,
+    clock: sessionClock,
+    folder: async (session) => (await gitTargets.workingFolder({ session })).path,
+    computer: () => parts.machine.shown.name,
+  });
+  parts.onStop(() => devices.stop());
+  const recordings = new Recordings({
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    devices: () => agentDevices,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  const cleanup = new WorktreeCleanup({
+    clock: sessionClock,
+    store: new SessionStore(parts.db),
+    sessions,
+    terminals,
+    sessionWorktrees,
+    worktrees,
+    checks: new CleanupChecks({ clock: sessionClock, runGit, targets: gitTargets, sessions }),
+    pullRequests,
+    settings: () => settings.values,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  parts.onStop(() => cleanup.close());
+  async function checkStart(params: ParsedParams<"sessions.start">) {
+    const { adapter } = sessions.checkStart(params);
+    refuseTurnedOff(adapter.id);
+    const check = await checks.get(adapter);
+    activeSender(params);
+    if (check.state !== "ready") throw new MethodError(errorCode.agentUnavailable, check.message);
+    if (params.model !== undefined) {
+      await models.checkChoice(adapter, params.model, params.thinkingLevel ?? null, params.fast);
+      activeSender(params);
+    }
+  }
+  const start = (params: ParsedParams<"sessions.start">) =>
+    record.time(
+      "start_session",
+      {
+        [genAi.agent]: known(genAi.agent, params.agent),
+        [genAi.model]: params.model,
+        "whaleshark.project.id": params.project,
+      },
+      async (span) => {
+        const started = await startSession(params);
+        span.set({ [genAi.conversation]: started.session.id });
+        return started;
+      },
+    );
+  async function startSession(params: ParsedParams<"sessions.start">) {
+    await record.time("step", { "whaleshark.step": "check_agent" }, () => checkStart(params));
+    const delivery = scheduled(params);
+    if (delivery?.validateFolder) await delivery.validateFolder();
+    activeSender(params);
+    const { worktree } = params;
+    if (worktree !== undefined)
+      return record.time("step", { "whaleshark.step": "worktree" }, () =>
+        sessionWorktrees.start({ ...params, worktree }),
+      );
+    return sessions.start(params);
+  }
+  function send(params: ParsedParams<"sessions.send">) {
+    if (missions.toldInstead(params)) return {};
+    const deliver = () => sessions.send(params).pending ?? {};
+    const validate = scheduled(params)?.validateFolder;
+    return sessions.inWorktree(
+      params.session,
+      validate ? () => validate().then(deliver) : deliver,
+      params,
+    );
+  }
+  const missions: Missions = new Missions({
+    db: parts.db,
+    directory: parts.directory,
+    sessions,
+    items: new SessionStore(parts.db),
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+    project: (id) => projects.get(id),
+    check: checkStart,
+    start,
+    send,
+    notify: (session, notice) => notifications.about(session, notice),
+    answered: (session, request) => notifications.answered(session, request),
+  });
+  const screenshots = new Screenshots({
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    clock: sessionClock,
+    log: parts.log,
+    fail: parts.fail,
+  });
+  const removals = new ProjectRemovals({
+    db: parts.db,
+    projects,
+    sessions,
+    screenshots,
+    recordings,
+    schedules: {
+      visible: (project) => schedules.visible(project),
+      delete: (id) => schedules.delete(id),
+    },
+    terminals,
+    closeTerminals: (target) =>
+      "session" in target
+        ? closeSessionTerminals(terminals, target.session, parts.log, true)
+        : closeProjectTerminals(terminals, target.project, parts.log),
+    worktrees,
+    sessionWorktrees,
+    variables: projectVariables,
+    attachments,
+    forgetFiles: (ids) => folderFiles?.forget(ids) ?? Promise.resolve(),
+    now: () => sessionClock.now(),
+    log: parts.log,
+  });
+  const search = new ConversationSearch({
+    dataDir: parts.dataDir,
+    clock: sessionClock,
+    log: parts.log,
+    sessions: (ids) => sessions.read({ sessions: ids }),
+    epoch: () => parts.directory.epoch,
+  });
+  parts.onStop(() => search.close());
+  const schedules = new Schedules({
+    ...parts,
+    sessions,
+    clock: sessionClock,
+    check: checkStart,
+    shell,
+    environment: () => environments.get(),
+    folder: (target) => gitTargets.workingFolder(target),
+    scope: () => {
+      const systemdRun = unitStarter({
+        serviceManager: options.serviceManager ?? false,
+        env: process.env,
+      });
+      return systemdRun === undefined ? undefined : { systemdRun, env: process.env };
+    },
+    start,
+    send,
+  });
+  settings.load();
+  record.describe({ "whaleshark.server.id": readServerId(parts.db) });
+  const receiver = new RecordReceiver({ record, dataDir: parts.dataDir, log: parts.log });
+  receiver.start();
+  record.keep(settings.values.keepRecord ?? true);
+  variables.changed();
+  parts.machine.setDisplay({
+    name: settings.values.displayName,
+    icon: settings.values.displayIcon,
+  });
+  sessions.recover();
+  projects.load();
+  shared.start();
+  projectVariables.prune();
+  sessions.load();
+  watches.load();
+  sessions.useSchedules(schedules);
+  hub.start();
+  const jobs = new TerminalJobs({
+    db: parts.db,
+    sessions,
+    terminals,
+    now: () => sessionClock.now(),
+    fail: parts.fail,
+  });
+  if (awake) {
+    const countJobs = () =>
+      awake.setJobs(terminals.list().some(({ job, state }) => job && state === "running"));
+    terminals.watch(countJobs);
+    countJobs();
+  }
+  closeArchivedTerminals(terminals, sessions, parts.log).catch(parts.fail);
+  attachments.start();
+  sessions.pages.start();
+  sessions.builds.start();
+  sessions.proofs.start();
+  screenshots.start();
+  recordings.open();
+  sessions.usage.start();
+  sessionWorktrees.recover().catch(parts.fail);
+  sessions.goOnAfterRestart();
+  missions.start();
+  parts.onStop(async () => {
+    awake?.stop();
+    browser.close();
+    forwards.cancel();
+    const readers = limits.close();
+    checks.close();
+    watches.close();
+    forges.stop();
+    attachments.stop();
+    sessions.pages.stop();
+    sessions.builds.stop();
+    sessions.proofs.stop();
+    screenshots.stop();
+    recordings.close();
+    sessions.usage.stop();
+    jobs.stop();
+    terminals.stop();
+    await Promise.all([readers, sessions.close(), missions.close(), chats.close(), logs.close()]);
+    rawLog.close();
+  });
+  const setups = new AgentSetups({
+    models,
+    dataDir: parts.dataDir,
+    checks,
+    environments,
+    sessions,
+    clock: sessionClock,
+    home: parts.home,
+    log: parts.log,
+  });
+  parts.onStop(async () => setups.shutdown());
+  const gitHubSignIn = new GitHubSignIn({
+    gitHub,
+    tool: gitHubTool,
+    request: () => forges.request(),
+    clock: sessionClock,
+    home: parts.home,
+    log: parts.log,
+  });
+  parts.onStop(async () => gitHubSignIn.shutdown());
+  const mcp = createMcpHandlers(parts, projects, files, options.adapters, sessionClock);
+  favorites.load();
+  const hubServers = hub.serveMcp({
+    list: mcp.list,
+    environment: () => environments.get(),
+    processes: parts.processes,
+    listener: parts.tools.url,
+  });
+  sessionTools.relay?.({
+    list: mcp.list,
+    hub: hubServers,
+    used: (server) => hub.mcpUsed(server),
+    folder: (session) => gitTargets.workingFolder({ session }),
+    trusted: (project, session) => sessions.isTrusted(project, session),
+    notice: (session, text) => sessions.addNotice(session, text),
+    processes: parts.processes,
+    log: parts.log,
+    clock: sessionClock,
+  });
+  parts.directory.beforeSubscribe = mcp.refresh;
+  const phones = phoneHandlers(
+    options.phones && {
+      ...options.phones,
+      uid: parts.uid,
+      dataDir: parts.dataDir,
+      clock: sessionClock,
+      log: parts.log,
+      displayName: () => settings.values.displayName,
+      notify: (notice) => notifications.say(notice),
+    },
+  );
+  parts.onStop(async () => phones.stop());
+  const others = otherComputers({
+    id: readServerId(parts.db),
+    dataDir: parts.dataDir,
+    clock: sessionClock,
+    log: parts.log,
+    shown: () => parts.machine.shown,
+    account: options.phones,
+  });
+  parts.machine.follow(() => others.shownChanged());
+  parts.onStop(async () => others.stop());
+  hub.tellAddresses(() => others.addresses());
+  others.onChanged(
+    hub.serveReach({
+      sshServer: (signal) => others.sshServer(signal),
+      network: ownNetwork,
+    }),
+  );
+  const work: LinkedWork = {
+    store: new AwayStore(parts.db),
+    conversation: toolConversation,
+    sessions: () => sessions,
+    toolSessions: () => sessions,
+    project: async (id) => {
+      await shared.ready();
+      return projects.get(id);
+    },
+    projects: () => projects.inOrder(),
+    projectWith: (key) => shared.withKey(key),
+    repository: async (target) => (await git.status({ target })).repository,
+    hearsGuests: (session) => guests?.hearsGuests(session) ?? false,
+    describe: async () => {
+      await shared.ready();
+      const { agents } = await toolConversation().agents();
+      const working = sessions
+        .conversation()
+        .active()
+        .filter(({ data }) => data.state === "working");
+      const isAtLimit = (agent: string) =>
+        !!limits
+          .latest(agent)
+          ?.windows.some(
+            ({ scope, percentUsed, resetsAt }) =>
+              scope === null &&
+              (percentUsed ?? 0) >= 100 &&
+              (resetsAt === null || resetsAt > sessionClock.now()),
+          );
+      return describe(projects.inOrder(), agents, working.length, isAtLimit);
+    },
+    observe: (changed) => parts.directory.observeSessions({ changed, log: parts.log }),
+  };
+  const computerLinks = new ComputerLinks({
+    id: readServerId(parts.db),
+    dataDir: parts.dataDir,
+    uid: parts.uid,
+    clock: sessionClock,
+    log: parts.log,
+    hub: hub.forLinks,
+    addresses: () => others.addresses(),
+    displayName: () => settings.values.displayName,
+    account: options.phones,
+    work,
+  });
+  const linkedWork = options.linkedWork?.(work) ?? computerLinks;
+  hub.useLinks(computerLinks);
+  parts.onStop(() => computerLinks.stop());
+  computerLinks.start();
+  const keys = openCloudKeys(parts.dataDir, parts.log);
+  const dictation = createDictationHandlers(
+    { ...parts, saved, keys: keys.dictation },
+    { clock: sessionClock, ...options.dictation },
+  );
+  dictation.useSessions(sessions);
+  const readAloud = createReadAloudHandlers(
+    { ...parts, keys: keys.readAloud },
+    { clock: sessionClock, ...options.readAloud },
+  );
+  const guestLinks = new Guests({
+    db: parts.db,
+    directory: parts.directory,
+    sessions,
+    around: (session) => ({
+      folders: foldersOf(parts.db, projects, session),
+      home: parts.home,
+    }),
+    hider: new Hider({
+      clock: sessionClock,
+      known: () => [
+        ...variables.allSecrets(),
+        ...projectVariables.allSecrets(),
+        ...mcp.list.allSecrets(),
+        ...allKeys(keys),
+        ...(titleApi.key ? [titleApi.key] : []),
+      ],
+      given: (text, options) => sessions.hideGiven(text, options),
+      isToken: (text) => parts.tools.containsToken(text),
+    }),
+    launcher:
+      options.guestLauncher ??
+      unitLauncher({ serviceManager: options.serviceManager ?? false, env: process.env }),
+    outside: options.guestsOutside ?? {
+      launcher: wayLauncher({ serviceManager: options.serviceManager ?? false, env: process.env }),
+    },
+    clock: sessionClock,
+    home: parts.home,
+    dataDir: parts.dataDir,
+    log: parts.log,
+    hub: hub.forGuests,
+    notify: (notice) => notifications.say(notice),
+  });
+  guests = guestLinks;
+  hub.useGuests(guestLinks);
+  parts.onStop(() => guestLinks.stop());
+  guestLinks.start();
+  const toDirectory = directoryHandlers(parts.directory);
+  return {
+    ...toDirectory,
+    "directory.subscribe": (params, call) => {
+      const subscribe = () => toDirectory["directory.subscribe"](params, call);
+      return shared.starting()?.then(subscribe) ?? subscribe();
+    },
+    ...notifications.handlers,
+    ...handlers,
+    "projects.create": async (params) => ({
+      project: clientProject(
+        await createProject(params, {
+          home: parts.home,
+          folders,
+          projectsFolder,
+          projects,
+          runGit,
+          clock: sessionClock,
+          log: parts.log,
+        }).then((project) => shared.joined(project)),
+      ),
+    }),
+    "projects.add": async (params) => {
+      const project = projects.add(await folders.checkProjectFolder(params.path));
+      return { project: clientProject(await shared.joined(project)) };
+    },
+    "projects.clone": (params) => clones.start(params),
+    "projects.bring": (params) => bringer.bring(params),
+    "projects.places": () =>
+      projectPlaces({
+        db: parts.db,
+        folders,
+        usual: projectsFolder(),
+        history: (sessions.usage.native ??= new NativeHistory()),
+        projects: projects.list(),
+      }),
+    "projects.toTrust": async ({ project }) => {
+      const found = projects.get(project);
+      if (!found) throw new MethodError(errorCode.notFound, "There is no such folder.");
+      return { holds: await holdsSomethingToTrust(found.path, parts.home) };
+    },
+    "projects.rename": async (params) => ({ project: clientProject(await shared.rename(params)) }),
+    "projects.setApart": async (params) => {
+      await shared.setApart(params);
+      return {};
+    },
+    "clones.subscribe": (_params, call) => {
+      call.subscribe(
+        "clones",
+        clones.subscribe((list) => call.sendEvent("clones.changed", { clones: list })),
+      );
+      return { clones: clones.list() };
+    },
+    "clones.cancel": ({ clone }) => clones.cancel(clone),
+    ...mcp.handlers,
+    ...phones.handlers,
+    ...others.handlers,
+    ...hub.handlers,
+    ...computerLinks.handlers,
+    ...guestLinks.handlers,
+    ...(phones.connected ? { phoneConnected: phones.connected } : {}),
+    ...dictation.handlers,
+    "titleApi.state": () => titleApi.state(),
+    "titleApi.setKey": (params) => titleApi.setKey(params),
+    "titleApi.removeKey": () => titleApi.removeKey(),
+    "titleApi.check": (params) => titleApi.check(params),
+    ...readAloud.handlers,
+    "server.activity": async () => ({
+      busy:
+        [
+          setups,
+          gitHubSignIn,
+          mcp.list.oauth,
+          clones,
+          dictation.dictation,
+          readAloud.readAloud,
+          schedules,
+          underway,
+        ].some(({ busy }) => busy) || (await terminals.busy()),
+      midStep: sessions.midStep,
+    }),
+    ...createTerminalHandlers(terminals),
+    ...createDeviceHandlers(devices, sessions.builds),
+    ...createBuildHandlers(sessions.builds),
+    ...createProofHandlers(sessions.proofs),
+    connected: (peer) => {
+      phones.greeted(peer);
+      shared.appConnected();
+      const disconnect = setups.connect(peer);
+      const leaveSignIn = gitHubSignIn.connect(peer.transfers);
+      if (peer.requester) visuals.connect(peer.requester, peer.app ?? "");
+      peer.forwards?.((open, request) => {
+        if (open.type === "open-computer") hub.connect(open.computer, request);
+        else forwards.open(open, request);
+      });
+      return () => {
+        if (peer.requester) {
+          browser.disconnect(peer.requester);
+          visuals.disconnect(peer.requester);
+        }
+        mcp.list.oauth.disconnect(peer.transfers);
+        phones.disconnected(peer.transfers);
+        others.disconnected(peer.transfers);
+        disconnect();
+        leaveSignIn();
+      };
+    },
+    "agents.setupProviders": (params) => setups.providers(params),
+    "agents.setupStart": (params, call) => setups.start(params, call),
+    "agents.setupInput": (params, call) => setups.input(params, call),
+    "agents.setupStop": ({ run }, call) => setups.stop(run, call),
+    "agents.setupRuns": () => setups.list(),
+    "agents.list": async () => ({ agents: await checks.list() }),
+    "agents.models": async (params) => ({
+      models: await models.list(sessions.adapter(params.agent), params.refresh),
+    }),
+    "sessions.start": start,
+    "sessions.switchAgent": (params) => {
+      refuseTurnedOff(params.agent);
+      return sessions.switchAgent(params, checks);
+    },
+    "sessions.setMode": (params) => {
+      missions.checkMode(params);
+      return sessions.setMode(params);
+    },
+    "sessions.setModel": (params) => sessions.setModel(params),
+    "sessions.compact": (params) =>
+      sessions.inWorktree(params.session, () => sessions.compact(params).pending ?? {}),
+    "sessions.commands": (params) => sessions.commands(params),
+    "sessions.send": send,
+    "sessions.stop": (params) => sessions.stop(params),
+    "sessions.points": (params) => sessions.sessionPoints(params),
+    "sessions.goBack": (params) => sessions.goBack(params),
+    "sessions.undoGoBack": (params) => sessions.undoGoBack(params),
+    "sessions.copy": (params) => sessions.copySession(params),
+    "sessions.stopSubagent": (params) => sessions.stopSubagent(params),
+    "sessions.stopBackground": (params) => sessions.stopBackground(params),
+    "sessions.answer": (params) => sessions.answer(params),
+    "sessions.queue": (params) => sessions.queue(params),
+    "sessions.unqueue": (params) => sessions.unqueue(params),
+    "sessions.editQueued": (params) => sessions.editQueued(params),
+    "sessions.moveQueued": (params) => sessions.moveQueued(params),
+    "sessions.sendQueued": (params) =>
+      sessions.inWorktree(params.session, () => sessions.sendQueued(params).pending ?? {}),
+    "sessions.restoreQueued": (params) => sessions.restoreQueued(params),
+    "sessions.rename": (params) => sessions.rename(params),
+    "sessions.pin": (params) => sessions.pin(params),
+    "sessions.keep": (params) => sessions.keep(params),
+    "sessions.snooze": (params) => sessions.snooze(params),
+    "sessions.goOn": (params) => sessions.goOn(params),
+    "sessions.archive": async (params) => {
+      missions.checkArchive(params);
+      return sessions.archive(params);
+    },
+    "sessions.markRead": (params) => sessions.markRead(params),
+    "sessions.markUnread": (params) => sessions.markUnread(params),
+    "sessions.archived": (params) => sessions.archivedPage(params),
+    "sessions.get": (params) => sessions.read(params),
+    "sessions.search": (params) => search.find(params),
+    "projects.setTrust": (params) => {
+      if (projects.setTrust(params.project, params.trust)) sessions.trustChanged(params.project);
+      return {};
+    },
+    "usage.limits": async (params) => {
+      const { agents } = await limits.list(params.refresh);
+      return {
+        agents: agents.map((entry) => planForClient(entry, params.includeScopedCredits)),
+      };
+    },
+    "usage.spendReset": async (params) =>
+      planForClient(
+        await limits.spend(params.agent, params.accountKey, params.handle),
+        params.handle !== undefined,
+      ),
+    "usage.report": (params) => usageReport(sessions.usage, params, settings.values.priceOverrides),
+    "settings.follow": ({ names }) => {
+      settings.follow(names);
+      return {};
+    },
+    "settings.update": (params, call) => {
+      settings.update("person", {
+        ...params,
+        ...(params.agentPreferences &&
+          leavesOutVariables(call) && {
+            agentPreferences: keepVariables(
+              settings.values.agentPreferences ?? {},
+              params.agentPreferences,
+            ),
+          }),
+      });
+      return {};
+    },
+    "agents.setSecret": ({ agent, name, value }) => {
+      variables.setSecret(agent, name, value);
+      recheck(agent);
+      reopenAgentSessions(agent);
+      return {};
+    },
+    "projects.setVariables": ({ project, env, changed }) => {
+      if (projects.setVariables(project, env, changed)) {
+        projectVariables.prune();
+        reopenProjectSessions(project);
+      }
+      return {};
+    },
+    "projects.setSecret": ({ project, name, value }) => {
+      projectVariables.setSecret(project, name, value);
+      reopenProjectSessions(project);
+      return {};
+    },
+    "projects.removal": ({ id }) => removals.preview(id),
+    "projects.remove": ({ id }) => removals.remove(id).finally(() => search.refresh()),
+    ...saved.handlers,
+    "favorites.add": (params) => {
+      favorites.add(params);
+      return {};
+    },
+    "favorites.remove": (params) => {
+      favorites.remove(params);
+      return {};
+    },
+    "sideChats.open": (params) => chats.open(params),
+    "sideChats.send": (params) => chats.send(params),
+    "sideChats.stop": (params) => chats.stop(params),
+    "sideChats.delete": (params) => chats.delete(params),
+    "sideChats.restore": (params) => chats.restore(params),
+    "timeline.fetch": (params) =>
+      chats.has(params.session) ? chats.fetch(params) : sessions.fetch(params),
+    "timeline.edits": (params) => sessions.edits(params),
+    "timeline.subscribe": (params, call) => {
+      const ofSideChat = chats.has(params.session);
+      if (!ofSideChat) sessions.check(params.session);
+      const stream = timelineStream(params.session);
+      const held = call.subscriptions();
+      if (
+        !held.includes(stream) &&
+        held.filter(isTimelineStream).length >= maxTimelineSubscriptions
+      ) {
+        parts.log(
+          `Refused a subscription to the timeline of session ${params.session}: the connection already follows ${maxTimelineSubscriptions} timelines`,
+        );
+        throw new MethodError(
+          errorCode.tooManySubscriptions,
+          `This connection already follows ${maxTimelineSubscriptions} timelines, its most, so it cannot follow another`,
+        );
+      }
+      const sendItems = (change: TimelineChanged) => call.sendEvent("timeline.changed", change);
+      const takesGrown = call.features?.includes(grownItemsFeature);
+      const subscription = ofSideChat
+        ? chats.subscribe(
+            params,
+            sendItems,
+            (chat) => call.sendEvent("sideChats.changed", chat),
+            takesGrown,
+          )
+        : sessions.subscribe(params, sendItems, takesGrown);
+      call.subscribe(stream, subscription.unsubscribe);
+      return subscription.result;
+    },
+    "timeline.unsubscribe": (params, call) => {
+      call.unsubscribe(timelineStream(params.session));
+      return {};
+    },
+    "forge.account": (params) => forges.account(params),
+    "forge.repositories": (params) => gitHub.listRepositories(params, forges.request()),
+    "forge.repository": (params) => gitHub.readRepository(params, forges.request()),
+    "projects.repositories": () =>
+      projectRepositories({
+        projects,
+        repositoryOf: (remote) => gitHub.repositoryOf(remote),
+        runGit,
+        clock: sessionClock,
+      }),
+    "forge.signIn": (params, call) => gitHubSignIn.start(params, call),
+    "forge.signInStop": ({ run }, call) => gitHubSignIn.stop(run, call),
+    ...reads,
+    ...writes,
+    "git.status": (params) => git.status(params),
+    "git.diff": (params) => git.diff(params),
+    "git.baseFiles": (params) => git.baseFiles(params),
+    "git.stage": (params) => gitWriter.stage(params),
+    "git.unstage": (params) => gitWriter.unstage(params),
+    "git.commit": (params) => gitWriter.commit(params),
+    "git.fetch": (params) => gitWriter.fetch(params),
+    "git.pull": (params) => gitWriter.pull(params),
+    "git.push": async (params) => {
+      const result = await gitWriter.push(params);
+      if (params.target.session) pullRequests.after(params.target.session, "push");
+      return result;
+    },
+    "git.writeMessage": (params) => commitTexts.write(params),
+    "git.startBranch": (params) => gitWriter.startBranch(params),
+    "links.list": (params) => pullRequests.list(params),
+    "links.refresh": (params) => pullRequests.refreshLinks(params),
+    "links.get": (params) => pullRequests.getLink(params),
+    "links.add": (params) => pullRequests.addLink(params),
+    "links.remove": (params) => pullRequests.removeLink(params),
+    "pullRequests.watch": (params) => watches.change(params),
+    "pullRequests.get": (params) => pullRequests.get(params),
+    "pullRequests.refresh": (params) => pullRequests.refresh(params),
+    "pullRequests.generate": (params) => pullRequests.generate(params),
+    "pullRequests.publish": (params) => pullRequests.publish(params),
+    "files.list": (params) => files.list(params),
+    "files.read": (params) => files.read(params),
+    "images.read": (params) => images.read(params),
+    "ports.list": async ({ session }) => {
+      const { path } = await gitTargets.workingFolder({ session });
+      const agents = join(parts.dataDir, agentRecordsFolder);
+      const background = sessions.backgroundCommands(session);
+      return { ports: await listSessionPorts({ folder: path, agents, background }) };
+    },
+    ...recordHandlers(parts.dataDir, receiver),
+    ...skillsHandlers({
+      adapters: options.adapters,
+      home: parts.home,
+      environment: () => environments.get(),
+      variables: readVariables,
+      folder: async (target) => {
+        const { path, project } = await gitTargets.workingFolder(target);
+        return { path, trusted: projects.get(project)?.trust === "trusted" };
+      },
+    }),
+    "files.find": (params) => files.find(params),
+    "files.locate": (params) => files.locate(params),
+    "worktrees.bases": (params) => worktrees.bases(params),
+    "sessions.moveToWorktree": (params) => sessionWorktrees.move(params),
+    "sessions.worktree": (params) => sessionWorktrees.details(params),
+    "worktrees.check": (params) => sessionWorktrees.check(params),
+    "worktrees.remove": (params) => sessionWorktrees.remove(params),
+    "worktrees.cleanupPlan": () => cleanup.plan(),
+    "worktrees.cleanUp": (params) => cleanup.cleanUp(params),
+    "projects.icon": (params) => projectIcons.read(params),
+    "projects.icons": (params) => projectIcons.choices(params),
+    "projects.setChoices": async (params) => {
+      await shared.setChoices(params);
+      return {};
+    },
+    "projects.setWorktreeSettings": async (params) => {
+      await shared.setWorktreeSettings(params);
+      return {};
+    },
+    "browser.announce": (params, call) => browser.announce(params, call.requester),
+    "pages.list": (params) => sessions.pages.list(params),
+    "pages.read": (params) => sessions.pages.read(params),
+    "pages.restore": (params) => sessions.pages.restore(params),
+    "attachments.upload": (params, call) =>
+      attachments.upload(
+        { ...params, audio: params.audio === true && !!call.features?.includes(audioFeature) },
+        call.transfers,
+      ),
+    "attachments.read": (params) => attachments.read(params.id),
+    "files.search": async (params, call) => {
+      const search = new AbortController();
+      call.subscribe(searchStream, () =>
+        search.abort(new MethodError(errorCode.superseded, "A newer search replaced this one.")),
+      );
+      try {
+        return await files.search(params, search.signal);
+      } finally {
+        if (!search.signal.aborted) call.unsubscribe(searchStream);
+      }
+    },
+    ...pullWrites,
+    "missions.create": (params) => missions.create(params),
+    "missions.update": (params) => missions.update(params),
+    "missions.get": (params) => missions.get(params),
+    "missions.archive": (params) => missions.archive(params),
+    "missions.answer": (params) => missions.answer(params),
+    "missions.keepDecision": (params) => missions.keepDecision(params),
+    "missions.seen": (params) => missions.seen(params),
+    "missions.readFile": (params) => missions.readFile(params),
+    "missions.writeFile": (params) => missions.changeFile(params),
+    "schedules.create": (params) => schedules.create(params),
+    "schedules.update": (params) => schedules.update(params),
+    "schedules.get": ({ id }) => schedules.get(id),
+    "schedules.delete": ({ id }) => schedules.delete(id),
+    "schedules.runs": (params, call) => {
+      const page = schedules.runs(params);
+      if (!call.features?.includes("schedule-checks")) {
+        for (const run of page.runs) {
+          if (run.outcome === "no-work") {
+            run.outcome = "skipped";
+            run.reason = "the check found no work";
+          }
+        }
+      }
+      return page;
+    },
+    "schedules.runNow": ({ id }) => schedules.runNow(id),
+  };
+}
+
+async function closeSessionTerminals(
+  terminals: Terminals,
+  session: string,
+  log: (line: string) => void,
+  removal = false,
+): Promise<void> {
+  await terminals.settleSession(session);
+  for (const terminal of terminals.list({ session })) {
+    await terminals.close(terminal.id, removal).catch((error: unknown) => {
+      log(
+        `Cannot close terminal ${terminal.id} of session ${session}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+}
+
+async function closeProjectTerminals(
+  terminals: Terminals,
+  project: string,
+  log: (line: string) => void,
+): Promise<void> {
+  for (const terminal of terminals.list({ project })) {
+    await terminals.close(terminal.id, true).catch((error: unknown) => {
+      log(
+        `Cannot close terminal ${terminal.id} of project ${project}: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+}
+
+async function closeArchivedTerminals(
+  terminals: Terminals,
+  sessions: Sessions,
+  log: (line: string) => void,
+): Promise<void> {
+  await terminals.settled();
+  const archived = new Set(
+    terminals
+      .list()
+      .flatMap(({ target }) => (target.session === undefined ? [] : [target.session]))
+      .filter((session) => sessions.isArchived(session)),
+  );
+  for (const session of archived) await closeSessionTerminals(terminals, session, log);
+}
+
+const searchStream = "files.search";
+
+const timelinePrefix = "timeline:";
+
+function timelineStream(session: string): string {
+  return `${timelinePrefix}${session}`;
+}
+
+function isTimelineStream(stream: string): boolean {
+  return stream.startsWith(timelinePrefix);
+}
+
+function legacyOutcome(entity: Entity): Entity {
+  if (
+    entity.kind !== "schedule" ||
+    !("lastRun" in entity.data) ||
+    entity.data.lastRun?.outcome !== "no-work"
+  )
+    return entity;
+  return {
+    ...entity,
+    data: { ...entity.data, lastRun: { ...entity.data.lastRun, outcome: "skipped" } },
+  };
+}
+
+export function directoryHandlers(
+  directory: Directory,
+): Pick<Handlers, "ping" | "directory.subscribe"> {
+  const legacyEvents = new WeakMap<DirectoryChanged, DirectoryChanged>();
+  function legacyEvent(change: DirectoryChanged) {
+    const cached = legacyEvents.get(change);
+    if (cached) return cached;
+    const entities = change.entities.map(legacyOutcome);
+    const event = entities.every((entity, index) => entity === change.entities[index])
+      ? change
+      : { ...change, entities };
+    legacyEvents.set(change, event);
+    return event;
+  }
+  return {
+    ping: () => ({}),
+    "directory.subscribe": (params, call) => {
+      const checks = call.features?.includes("schedule-checks");
+      const subscription = directory.subscribe(params.cursor, (change) =>
+        call.sendEvent("directory.changed", checks ? change : legacyEvent(change)),
+      );
+      call.subscribe("directory", subscription.unsubscribe);
+      const { result } = subscription;
+      return checks ? result : { ...result, entities: result.entities.map(legacyOutcome) };
+    },
+  };
+}

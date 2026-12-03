@@ -1,0 +1,681 @@
+package io.github.wilsonwan.whaleshark
+
+import android.animation.ValueAnimator
+import androidx.activity.compose.LocalActivity
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.protocol.EntityData
+import io.github.wilsonwan.whaleshark.protocol.ItemContent
+import io.github.wilsonwan.whaleshark.protocol.LimitAction
+import io.github.wilsonwan.whaleshark.protocol.SessionState
+import io.github.wilsonwan.whaleshark.sessions.*
+import io.github.wilsonwan.whaleshark.theme.ColorTokens
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import io.github.wilsonwan.whaleshark.theme.LocalWhalesharkColors
+import java.time.LocalDate
+import java.time.ZoneId
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.runningFold
+import kotlinx.coroutines.launch
+
+private class Page(val snapshot: TimelineSnapshot, previousKeys: Set<String> = emptySet()) {
+    private val base = conversationRows(snapshot.items, previousKeys)
+    val keys = base.mapTo(HashSet()) { it.key }
+    val rows =
+        ZoneId.systemDefault().let { zone ->
+            base
+                .withChanges()
+                .withDays(snapshot.cursor != null && !snapshot.older, zone, LocalDate.now(zone))
+        }
+    val working = working(snapshot.items)
+}
+
+@Composable
+internal fun LoadingConversation(requestKind: String? = null) {
+    val request = requestKind?.let(::requestHeading)
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
+    val color =
+        if (request == null) muted else LocalWhalesharkColors.current[ColorTokens.statusApprBadgeFg]
+    Row(
+        Modifier.fillMaxWidth()
+            .testTag(if (request == null) "timeline-loading" else "request-loading")
+            .semantics(mergeDescendants = true) {}
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Icon(
+            request?.second ?: LineIcons.clock,
+            contentDescription = null,
+            Modifier.size(18.dp),
+            tint = color,
+        )
+        Column {
+            if (request != null)
+                Text(request.first, color = color, style = MaterialTheme.typography.labelLarge)
+            Text(
+                if (request == null) "Loading conversation…" else "Loading the request…",
+                color = muted,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        }
+    }
+}
+
+private fun LazyListState.nearBottom(threshold: Int): Boolean {
+    if (!canScrollForward) return true
+    val info = layoutInfo
+    val last = info.visibleItemsInfo.lastOrNull() ?: return true
+    return last.index >= info.totalItemsCount - 2 &&
+        last.offset + last.size - (info.viewportEndOffset - info.afterContentPadding) <= threshold
+}
+
+@Composable
+internal fun Conversation(
+    store: TimelineStore,
+    session: EntityData.Session,
+    agent: String,
+    connected: Boolean,
+    epoch: String?,
+    visuals: Visuals?,
+    machine: MachineSessions,
+    showLoading: Boolean,
+    subagents: SubagentLinks,
+    roomBelow: Dp,
+    watch: (() -> Unit)? = null,
+    reopen: () -> Unit,
+) {
+    val list = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    val threshold = with(LocalDensity.current) { 48.dp.roundToPx() }
+    var page by remember(store) { mutableStateOf(Page(TimelineSnapshot())) }
+    var opened by rememberSaveable { mutableStateOf<String?>(null) }
+    val works = connected && session.state == SessionState.WORKING
+    val folder = LocalSessionFolder.current.path
+    val book = if (session.links == null) null else rememberLinkBook(machine, store.session)
+    val pulls = book?.links?.pulls.orEmpty()
+    val coordinates = session.coordinates
+    var newsOpened by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var showsEarlier by rememberSaveable { mutableStateOf(!coordinates) }
+    fun rowsOf(next: Page): List<ConversationRow> {
+        val all = next.rows.shown(connected, works).withLinks(pulls)
+        if (!coordinates) return all
+        val zone = ZoneId.systemDefault()
+        val today = LocalDate.now(zone)
+        val near = if (showsEarlier) all else all.withFold(today, zone, next.snapshot.older)
+        return near.withNews(newsOpened.toSet())
+    }
+    val arranged by rememberUpdatedState { next: Page -> rowsOf(next) }
+    val counted by rememberUpdatedState { next: Page ->
+        rowsOf(next).size + if (works) 1 else 0
+    }
+    var following by rememberSaveable { mutableStateOf(true) }
+    val near by
+        remember(list, threshold) {
+            derivedStateOf {
+                if (list.layoutInfo.totalItemsCount == 0) following else list.nearBottom(threshold)
+            }
+        }
+    var returning by rememberSaveable { mutableStateOf(false) }
+    var toEnd by remember(store) { mutableStateOf(false) }
+    val going by rememberUpdatedState(machine.place?.session == store.session)
+    LaunchedEffect(store, list) {
+        store.snapshot
+            .runningFold(Page(TimelineSnapshot())) { previous, snapshot ->
+                Page(snapshot, previous.keys)
+            }
+            .drop(1)
+            .flowOn(Dispatchers.Default)
+            .conflate()
+            .collect { next ->
+                val old = page.snapshot
+                val fresh = next.snapshot
+                if (
+                    (returning || near) &&
+                        !going &&
+                        !fresh.detached &&
+                        fresh.cursor != null &&
+                        (old.items !== fresh.items || returning)
+                )
+                    toEnd = true
+                page = next
+            }
+    }
+    val displayed = page
+    val state = displayed.snapshot
+    val rows =
+        remember(displayed, connected, works, pulls, newsOpened, showsEarlier) {
+            rowsOf(displayed)
+        }
+    DisposableEffect(toEnd) {
+        if (toEnd) {
+            list.requestScrollToItem(counted(page))
+            returning = false
+            toEnd = false
+        }
+        onDispose {}
+    }
+    val shownRows by rememberUpdatedState(rows)
+    LaunchedEffect(store, machine.place) {
+        val place = machine.place?.takeIf { it.session == store.session } ?: return@LaunchedEffect
+        showsEarlier = true
+        val loaded = store.loadTo(place.seq)
+        val items = store.snapshot.value.items
+        snapshotFlow { page.snapshot.items.firstOrNull()?.seq == items.firstOrNull()?.seq }
+            .first { it }
+        withFrameNanos {}
+        val index = shownRows.indexOf(place.item, place.seq)
+        if (loaded && index >= 0) {
+            following = false
+            list.scrollToItem(index, place.above)
+        }
+        machine.place = null
+    }
+    LaunchedEffect(store, list, machine) {
+        snapshotFlow {
+            val row = shownRows.getOrNull(list.firstVisibleItemIndex)
+            if (near || row == null) null
+            else {
+                val above =
+                    if (row.part == RowPart.ITEM || row.part == RowPart.STEPS)
+                        list.firstVisibleItemScrollOffset
+                    else 0
+                SessionPlace(store.session, row.item.id, row.item.seq, above)
+            }
+        }
+            .collect { machine.reading = it }
+    }
+    DisposableEffect(pulls, roomBelow) {
+        if (near && !going && !page.snapshot.detached) list.requestScrollToItem(counted(page))
+        onDispose {}
+    }
+    val end = rows.size + if (works) 1 else 0
+    val lifecycle = LocalLifecycleOwner.current.lifecycle.currentStateFlow
+    val window = LocalWindowInfo.current
+    val activity = LocalActivity.current as? MainActivity
+    fun uncovered() = window.isWindowFocused && activity?.covers == 0
+    val phase by lifecycle.collectAsState()
+    val source = machine.link.state.collectAsState().value as? Connected
+    val cursor = state.cursor
+    val expectedItems = end + 1
+    val latest by
+        remember(list, expectedItems) {
+            derivedStateOf {
+                !list.canScrollForward && list.layoutInfo.totalItemsCount == expectedItems
+            }
+        }
+    if (
+        connected &&
+            uncovered() &&
+            source != null &&
+            phase == Lifecycle.State.RESUMED &&
+            session.unread &&
+            latest &&
+            state.current &&
+            !state.detached &&
+            cursor != null &&
+            cursor.epoch == epoch
+    ) {
+        DisposableEffect(machine, store, cursor, source, lifecycle) {
+            val hide =
+                machine.reads.show(store, cursor, source) {
+                    uncovered() &&
+                        lifecycle.value == Lifecycle.State.RESUMED &&
+                        latest &&
+                        visuals?.full == null
+                }
+            onDispose(hide)
+        }
+    }
+    val canFetch =
+        connected &&
+            state.older &&
+            rows.firstOrNull()?.part != RowPart.EARLIER &&
+            (state.current || state.detached) &&
+            state.cursor?.epoch == epoch
+    LaunchedEffect(canFetch, state.problem, state.loadingOlder, end) {
+        if (canFetch && state.problem == null && !state.loadingOlder) {
+            snapshotFlow {
+                list.layoutInfo.totalItemsCount == end + 1 && !list.canScrollBackward
+            }
+                .collect { if (it) store.loadOlder() }
+        }
+    }
+    if (state.loadingOlder)
+        LinearProgressIndicator(Modifier.fillMaxWidth().testTag("timeline-loading"))
+    else if (showLoading && connected && state.cursor == null && state.problem == null)
+        LoadingConversation()
+    state.problem?.let { failure ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(failure.message, Modifier.weight(1f), color = MaterialTheme.colorScheme.error)
+            Action(
+                "Try again",
+                "retry-timeline",
+                enabled = if (failure.retry == TimelineRetry.PAGE) canFetch else connected,
+            ) {
+                when (failure.retry) {
+                    TimelineRetry.PAGE -> scope.launch { store.loadOlder() }
+                    TimelineRetry.SUBSCRIBE -> scope.launch { store.retrySubscription() }
+                    TimelineRetry.REOPEN -> reopen()
+                }
+            }
+        }
+    }
+    if (state.cursor == null && state.items.isEmpty()) return
+    val cache =
+        remember(store, state.cursor?.epoch) {
+            MarkdownCache({ parseMarkdown(it, pictures = true) })
+        }
+    var seen by rememberSaveable(state.cursor?.epoch) { mutableLongStateOf(0) }
+    LaunchedEffect(list, state.cursor?.epoch) {
+        var height = 0
+        snapshotFlow { list.layoutInfo.viewportSize.height to near }
+            .collect { (next, atEnd) ->
+                if ((height == 0 || next < height) && following && !page.snapshot.detached)
+                    list.requestScrollToItem(counted(page))
+                else following = atEnd
+                height = next
+            }
+    }
+    val spoken = machine.composer?.takeIf { it.id == store.session }?.spokenSent ?: 0
+    LaunchedEffect(spoken) {
+        if (spoken == 0) return@LaunchedEffect
+        if (state.detached) {
+            returning = true
+            store.returnToLatest()
+        } else list.requestScrollToItem(counted(page))
+    }
+    val controls = machine.composer?.takeIf { it.id == store.session }
+    val sent = controls?.sent
+    val onTheirWay = controls?.held?.onTheirWay(state.items).orEmpty()
+    val arriving = remember(rows, sent) { sent?.let { rows.lastOrNull(it::isIn)?.key } }
+    LaunchedEffect(arriving) {
+        if (arriving != null && !near) controls?.sent = null
+    }
+    LaunchedEffect(near, state.cursor?.epoch, state.appended) {
+        if (near) seen = state.appended
+    }
+    val nothing = rows.isEmpty() && onTheirWay.isEmpty() && session.wentBack == null
+    if (state.current && nothing && !works) Quiet(LineIcons.messagesSquare, "No messages yet.")
+    val open = remember {
+        { key: String ->
+            val row = shownRows.find { it.key == key }
+            when (row?.part) {
+                RowPart.NEWS ->
+                    newsOpened = if (key in newsOpened) newsOpened - key else newsOpened + key
+                RowPart.EARLIER -> {
+                    val after = shownRows.getOrNull(1)?.key
+                    showsEarlier = true
+                    val place = arranged(page).indexOfFirst { it.key == after }
+                    if (place > 0) list.requestScrollToItem(place)
+                }
+                else -> opened = key
+            }
+        }
+    }
+    val mendable =
+        remember(state, session.archivedAt) {
+            if (session.archivedAt == null) state.mendableEnd() else null
+        }
+    val failedEnd =
+        remember(state, session.archivedAt) {
+            if (session.archivedAt == null) state.failedEnd() else null
+        }
+    fun keep(key: String, grown: Float) {
+        val first = list.layoutInfo.visibleItemsInfo.firstOrNull()
+        if (near && !page.snapshot.detached) list.requestScrollToItem(counted(page))
+        else if (first?.key == key && list.firstVisibleItemScrollOffset > 0)
+            list.dispatchRawDelta(grown)
+    }
+    val offered = machine.pictures.offers(source)
+    var resting by remember(list) { mutableStateOf(following) }
+    LaunchedEffect(list) {
+        var before = list.firstVisibleItemIndex
+        snapshotFlow { Triple(near, list.isScrollInProgress, list.firstVisibleItemIndex) }
+            .collect { (atEnd, moves, first) ->
+                if (atEnd || moves || first < before) resting = atEnd
+                before = first
+            }
+    }
+    val top = remember { mutableFloatStateOf(0f) }
+    val keepPlace by rememberUpdatedState { grown: Float, from: Float ->
+        if (resting && !page.snapshot.detached) list.requestScrollToItem(counted(page))
+        else if (from < top.floatValue) list.dispatchRawDelta(grown)
+    }
+    val newest = onTheirWay.lastOrNull()
+    LaunchedEffect(newest?.key) {
+        if (newest == null || !resting || page.snapshot.detached) return@LaunchedEffect
+        delay(SHOWN_AFTER)
+        list.requestScrollToItem(counted(page))
+    }
+    ShowVisuals(visuals)
+    val running = works || session.state == SessionState.NEEDS_YOU
+    val closing = remember(rows, running) { rows.closingAnswers(running) }
+    val ask =
+        remember(controls, session.archivedAt, agent) {
+            controls
+                ?.takeIf { session.archivedAt == null }
+                ?.let { { text: String -> it.ask(Excerpt(ExcerptKind.QUOTE, agent, text)) } }
+        }
+    val goingBack = machine.goingBack(store.session)
+    val actions =
+        rememberMessageActions(
+            goingBack,
+            controls,
+            session,
+            source.takeIf { connected },
+            remember(rows) { rows.ownMessages().lastOrNull()?.let { rows[it].item.id } },
+        )
+    goingBack.question?.let { LostFilesDialog(it, goingBack::dismissQuestion) }
+    val density = LocalDensity.current
+    val keyboard = WindowInsets.ime
+    val side = LocalSideChat.current?.sheet
+    Box(
+        Modifier.fillMaxSize().pullsUp(side) {
+            !list.canScrollForward && !page.snapshot.detached && keyboard.getBottom(density) == 0
+        }
+    ) {
+        MessageText {
+            LazyColumn(
+                Modifier.fillMaxSize().lifts(side).testTag("timeline").onGloballyPositioned {
+                    top.floatValue = it.positionInWindow().y
+                },
+                state = list,
+                contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+            ) {
+                items(
+                    rows,
+                    key = { it.key },
+                    contentType = {
+                        if (it.part == RowPart.ITEM) it.item.content::class else it.part
+                    },
+                ) { row ->
+                    Box(
+                        if (row.key != arriving) Modifier
+                        else Modifier.arrives(list, row.key) { controls?.sent = null }
+                    ) {
+                        val pictures =
+                            remember(offered, store) {
+                                if (!offered) null
+                                else
+                                    SessionPictures(machine.pictures, store.session) { grown, from
+                                        ->
+                                        keepPlace(grown, from)
+                                    }
+                            }
+                        CompositionLocalProvider(
+                            LocalSessionPictures provides pictures,
+                            LocalAsk provides ask,
+                            LocalMessageActions provides actions,
+                        ) {
+                            ConversationItem(
+                                row,
+                                agent,
+                                cache,
+                                visuals,
+                                { grown -> keep(row.key, grown) },
+                                open,
+                                book?.own,
+                                { machine.links.visit(store.session, it) },
+                                subagents,
+                                {
+                                    if (mendable != null && mendable.id == row.item.id)
+                                        if (mendable.end.untrusted)
+                                            UntrustedActions(
+                                                machine,
+                                                session.project,
+                                                store.session,
+                                                mendable.message,
+                                                connected,
+                                            )
+                                        else
+                                            SignedOutActions(
+                                                machine,
+                                                session.agent,
+                                                store.session,
+                                                mendable.message,
+                                                connected,
+                                            )
+                                },
+                                { end ->
+                                    val last = failedEnd?.takeIf { it.id == row.item.id }
+                                    if (last == null) FailedTurn(end)
+                                    else
+                                        FailedTurn(
+                                            end,
+                                            session.limitAction == LimitAction.CONTINUE,
+                                        ) {
+                                            FailedActions(
+                                                machine,
+                                                store.session,
+                                                session,
+                                                end,
+                                                last,
+                                                connected,
+                                            )
+                                        }
+                                },
+                                rememberSpeech(machine.machineId, store.session, row),
+                                row.key in closing,
+                            ) {
+                                if (near && !page.snapshot.detached)
+                                    list.requestScrollToItem(counted(page))
+                            }
+                        }
+                    }
+                }
+                val working = displayed.working
+                val step = working?.step?.line(folder = folder)
+                if (works)
+                    item(WORKING) {
+                        val steps = displayed.rows.lastOrNull { it.part != RowPart.CHANGES }
+                        WorkingLine(
+                            remember(working, session.workingSince, session.lastActivity, folder) {
+                                Working(
+                                    step?.title ?: working?.words ?: "Working",
+                                    session.workingSince ?: working?.since ?: session.lastActivity,
+                                    working?.stepSince,
+                                    endsWithPath = step?.endsWithPath == true,
+                                )
+                            },
+                            watch = watch,
+                            open =
+                                steps
+                                    ?.takeIf { it.part == RowPart.STEPS }
+                                    ?.let { { opened = it.key } },
+                        )
+                    }
+                item {
+                    Column(
+                        Modifier.onSizeChanged {
+                            if (resting && !page.snapshot.detached)
+                                list.requestScrollToItem(counted(page))
+                        }
+                    ) {
+                        if (works && working?.step?.installsTools == true)
+                            AgentToolsProgress(machine)
+                        for (message in onTheirWay) key(message.key) {
+                            SendingMessage(message, connected) { controls?.sent = null }
+                        }
+                        if (session.wentBack != null)
+                            WentBackLine(connected && !goingBack.busy, goingBack::undo)
+                        Spacer(Modifier.height(roomBelow))
+                    }
+                }
+            }
+        }
+        if (side != null) PullHint(side, Modifier.align(Alignment.BottomCenter))
+        val toOwn = rememberWayToOwnMessage(list, rows, store, state, canFetch)
+        Row(
+            Modifier.align(Alignment.BottomEnd).padding(horizontal = 16.dp, vertical = 12.dp),
+            Arrangement.spacedBy(8.dp),
+        ) {
+            if (toOwn != null) OwnMessageButton(toOwn)
+            if (state.detached || !near && !returning) {
+                val fresh = if (state.detached) 0L else (state.appended - seen).coerceAtLeast(0)
+                JumpButton(fresh, enabled = !state.detached || connected) {
+                    if (state.detached) {
+                        returning = true
+                        scope.launch { store.returnToLatest() }
+                    } else list.requestScrollToItem(counted(page))
+                }
+            }
+        }
+    }
+    val shown = opened?.let { key -> displayed.rows.find { it.key == key } }
+    if (shown != null) {
+        val close = { opened = null }
+        MessageText {
+            when (shown.part) {
+                RowPart.STEPS -> StepsSheet(shown, close)
+                RowPart.CHANGES -> ChangesSheet(shown.steps, close)
+                RowPart.TOGETHER -> FilesSheet(shown.steps, close)
+                else ->
+                    (shown.item.content as? ItemContent.Request)?.let {
+                        RecordSheet(
+                            it,
+                            { TrustLater(machine, session.project, it, connected) },
+                            close,
+                        )
+                    }
+            }
+        }
+    }
+}
+
+private const val WORKING = "working"
+
+/** What the person just sent, until it stands in the conversation. */
+internal class Sent(text: String, private val after: Long) {
+    private val text = text.trim()
+
+    fun isIn(row: ConversationRow) =
+        row.part == RowPart.ITEM &&
+            row.item.seq > after &&
+            (row.item.content as? ItemContent.User)?.text?.trim() == text
+}
+
+private const val TRAVEL_TIME = 320
+
+/** Brings a sent message up from the box under the [list] to its place. */
+@Composable
+private fun Modifier.arrives(list: LazyListState, key: String, arrived: () -> Unit): Modifier {
+    val progress = remember { Animatable(if (ValueAnimator.areAnimatorsEnabled()) 0f else 1f) }
+    LaunchedEffect(progress) {
+        progress.animateTo(1f, tween(TRAVEL_TIME, easing = FastOutSlowInEasing))
+        arrived()
+    }
+    return graphicsLayer {
+        val info = list.layoutInfo
+        val place = info.visibleItemsInfo.find { it.key == key }
+        val way = if (place == null) 0 else info.viewportEndOffset - place.offset
+        translationY = way * (1f - progress.value)
+    }
+}
+
+@Composable
+private fun rememberJumpArrival(): State<Float> {
+    val progress = remember { Animatable(if (ValueAnimator.areAnimatorsEnabled()) 0f else 1f) }
+    LaunchedEffect(progress) { progress.animateTo(1f, tween(180, easing = LinearOutSlowInEasing)) }
+    return progress.asState()
+}
+
+@Composable
+private fun JumpButton(
+    fresh: Long,
+    enabled: Boolean,
+    jump: () -> Unit,
+) {
+    val name = if (fresh > 0) "Jump to latest, $fresh new" else "Jump to latest"
+    val colors = MaterialTheme.colorScheme
+    val arrival by rememberJumpArrival()
+    Box(
+        Modifier.size(touchTarget).graphicsLayer {
+            compositingStrategy = CompositingStrategy.ModulateAlpha
+            alpha = 0.25f + 0.75f * arrival
+        }
+    ) {
+        HeaderSurface(
+            jump,
+            Modifier.fillMaxSize(),
+            Modifier.testTag("jump-latest").semantics {
+                contentDescription = name
+                role = Role.Button
+            },
+            enabled,
+            CircleShape,
+            if (fresh > 0) colors.primaryContainer else colors.surfaceContainerHighest,
+            when {
+                !enabled -> colors.onSurfaceVariant
+                fresh > 0 -> colors.onPrimaryContainer
+                else -> colors.onSurface
+            },
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Icon(
+                    LineIcons.arrowDown,
+                    contentDescription = null,
+                    Modifier.size(iconSize).graphicsLayer {
+                        translationY = 3.dp.toPx() * (1f - arrival)
+                    },
+                )
+            }
+        }
+        if (fresh > 0) {
+            val badge by rememberJumpArrival()
+            val label = MaterialTheme.typography.labelSmall
+            val room = (touchTarget - iconSize) / 2 + 4.dp
+            val fits = with(LocalDensity.current) { label.lineHeight.toDp() <= room }
+            val position =
+                Modifier.align(Alignment.TopEnd)
+                    .then(
+                        if (fits) Modifier.offset(y = (-4).dp)
+                        else Modifier.offset(x = (-5).dp, y = 3.dp).size(9.dp)
+                    )
+                    .testTag("jump-badge")
+                    .clearAndSetSemantics {}
+                    .graphicsLayer {
+                        alpha = 0.25f + 0.75f * badge
+                        scaleX = 0.5f + 0.5f * badge
+                        scaleY = scaleX
+                    }
+            if (fits)
+                Badge(position, colors.primary, colors.onPrimary) {
+                    Text(if (fresh > 99) "99+" else "$fresh", maxLines = 1, style = label)
+                }
+            else Badge(position, colors.primary)
+        }
+    }
+}

@@ -1,0 +1,154 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { describe, expect, test } from "vite-plus/test";
+import {
+  maxAttachmentIdLength,
+  maxAttachmentNameLength,
+  maxMessageAttachments,
+} from "./attachments.ts";
+import { entityKinds, maxSessionQueue } from "./directory.ts";
+import { maxFrameLength } from "./frame.ts";
+import { encodeMessage } from "./messages.ts";
+import {
+  maxMessageLength,
+  maxQueueEntryIdLength,
+  maxQueueEntryKindLength,
+  queueEntrySchema,
+  sessionsQueueResultSchema,
+  sessionsSendParamsSchema,
+  sessionsSetModelParamsSchema,
+  sessionsStartParamsSchema,
+} from "./sessions.ts";
+
+const session = "8e2d4c6a-1f3b-4a5c-9d7e-0b1c2d3e4f5a";
+const entry = { id: "e1", kind: "follow-up", text: "Then run the suite", at: 1765451101000 };
+
+describe("sessions.send delivery", () => {
+  test("is optional, and has no default", () => {
+    expect(sessionsSendParamsSchema.parse({ session, text: "x" })).toEqual({ session, text: "x" });
+  });
+});
+
+describe("queue entries", () => {
+  test("an agent's entry names the sending session, without its permission ceiling or hops", () => {
+    const from = { session: "🐋".repeat(200) };
+    expect(
+      queueEntrySchema.parse({ ...entry, from: { ...from, ceiling: "auto", hops: 2 } }),
+    ).toEqual({ ...entry, from });
+    for (const bad of [null, {}, { session: "" }, { session: from.session + "x" }]) {
+      expect(queueEntrySchema.safeParse({ ...entry, from: bad }).success).toBe(false);
+    }
+    expect(
+      sessionsSendParamsSchema.parse({ session, text: "Hello", from, hops: 1, ceiling: "auto" }),
+    ).toEqual({ session, text: "Hello" });
+  });
+
+  test("an unknown kind parses, and the entry is kept", () => {
+    expect(queueEntrySchema.parse({ ...entry, kind: "reminder" })).toEqual({
+      ...entry,
+      kind: "reminder",
+    });
+  });
+
+  test("unknown fields of an entry and of the result are dropped", () => {
+    expect(
+      sessionsQueueResultSchema.parse({ entries: [{ ...entry, tags: [] }], version: 3 }),
+    ).toEqual({ entries: [entry] });
+  });
+
+  test("the largest result, as a reply, fits in one frame", () => {
+    const largest = {
+      entries: Array.from({ length: maxSessionQueue }, (_, index) => ({
+        id: String(index).padStart(maxQueueEntryIdLength, "a"),
+        kind: "\u0001".repeat(maxQueueEntryKindLength),
+        text: "\u0001".repeat(maxMessageLength),
+        at: Number.MAX_SAFE_INTEGER,
+        from: { session: "\u0001".repeat(200) },
+        attachments: Array.from({ length: maxMessageAttachments }, (_, number) => ({
+          id: String(number).padStart(maxAttachmentIdLength, "a"),
+          kind: "image",
+          name: "\u0001".repeat(maxAttachmentNameLength),
+          size: Number.MAX_SAFE_INTEGER,
+          mediaType: "image/webp",
+        })),
+      })),
+    };
+    expect(sessionsQueueResultSchema.parse(largest)).toEqual(largest);
+    expect(largest.entries).toHaveLength(20);
+    expect(largest.entries[0]?.text).toHaveLength(100_000);
+    expect(largest.entries[0]?.id).toHaveLength(64);
+    expect(largest.entries[0]?.kind).toHaveLength(64);
+    const frame = encodeMessage({ type: "reply", id: Number.MAX_SAFE_INTEGER, result: largest });
+    expect(frame.length).toBeLessThanOrEqual(maxFrameLength + 4);
+  });
+});
+
+describe("the session's queue field", () => {
+  const data = {
+    project: "p",
+    agent: "fake",
+    title: "",
+    state: "idle",
+    created: 1,
+    lastActivity: 1,
+    request: null,
+  };
+
+  test("a session with a queue keeps count and version, and drops unknown fields", () => {
+    const parsed = entityKinds.session.data.parse({
+      ...data,
+      queue: { count: 2, version: 7, oldest: 1 },
+    });
+    expect(parsed.queue).toEqual({ count: 2, version: 7 });
+  });
+});
+
+describe("sessions.start with a model", () => {
+  const start = { project: "p", agent: "fake" };
+
+  test("takes an optional model and thinking level", () => {
+    expect(sessionsStartParamsSchema.parse(start)).toEqual(start);
+    const chosen = { ...start, model: "fake-large", thinkingLevel: "high" };
+    expect(sessionsStartParamsSchema.parse(chosen)).toEqual(chosen);
+  });
+});
+
+describe("sessions.start from a forge item", () => {
+  const start = { project: "p", agent: "fake" };
+
+  test("takes an issue or pull request number", () => {
+    for (const kind of ["issue", "pullRequest"]) {
+      const from = { ...start, from: { kind, number: 2 ** 31 - 1 } };
+      expect(sessionsStartParamsSchema.parse(from)).toEqual(from);
+    }
+    for (const from of [
+      { kind: "run", number: 1 },
+      { kind: "issue", number: 0 },
+      { kind: "issue", number: 2 ** 31 },
+      { kind: "issue" },
+    ])
+      expect(sessionsStartParamsSchema.safeParse({ ...start, from }).success).toBe(false);
+  });
+});
+
+describe("sessions.setModel", () => {
+  const params = (fields: Record<string, unknown>) =>
+    sessionsSetModelParamsSchema.safeParse({
+      session,
+      model: null,
+      thinkingLevel: null,
+      ...fields,
+    });
+
+  test("a level with a null model fails", () => {
+    const result = params({ thinkingLevel: "low" });
+    expect(result.success).toBe(false);
+    expect(result.error?.issues[0]?.path).toEqual(["thinkingLevel"]);
+  });
+
+  test("both fields are required", () => {
+    expect(sessionsSetModelParamsSchema.safeParse({ session, model: "m" }).success).toBe(false);
+    expect(sessionsSetModelParamsSchema.safeParse({ session, thinkingLevel: null }).success).toBe(
+      false,
+    );
+  });
+});

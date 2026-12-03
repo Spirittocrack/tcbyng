@@ -1,0 +1,78 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import type { Command } from "./registry";
+
+const groups: readonly { name: string; names: Readonly<Record<string, string>> }[] = [
+  {
+    name: "General",
+    names: {
+      "palette.open": "Search sessions and commands",
+      "session.new": "New session",
+      "settings.open": "Settings",
+      "help.shortcuts": "Keyboard shortcuts",
+      "settings.connections": "Connections",
+      "history.back": "Back",
+      "history.forward": "Forward",
+      "session.dictate": "Dictate",
+      "session.sideChat": "Side chat",
+    },
+  },
+  {
+    name: "Window",
+    names: {
+      "layout.sidebar": "Sidebar",
+      "layout.tools": "Side panel",
+      "layout.bottom": "Terminal",
+      "files.show": "Files",
+      "files.go": "Go to a file",
+      "files.search": "Search in files",
+      "git.show": "Git",
+    },
+  },
+  {
+    name: "Terminal",
+    names: {
+      "terminal.new": "New terminal",
+      "terminal.next": "Next terminal",
+      "terminal.previous": "Previous terminal",
+    },
+  },
+  {
+    name: "Forge",
+    names: { "forge.search": "Search in the Forge", "forge.refresh": "Refresh the Forge" },
+  },
+];
+
+export interface Shortcut {
+  /** What it does, in the words of the app's own labels. */
+  name: string;
+  keys: string;
+  command: Command;
+}
+
+export interface ShortcutGroup {
+  name: string;
+  shortcuts: readonly Shortcut[];
+}
+
+/**
+ * The commands with a shortcut, by where they belong. With a query, only those whose name, title,
+ * extra words, keys or group name contain every word of it.
+ */
+export function shortcutGroups(commands: readonly Command[], query = ""): ShortcutGroup[] {
+  const words = query.toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const byId = new Map(commands.map((command) => [command.id, command]));
+  return groups
+    .map((group) => ({
+      name: group.name,
+      shortcuts: Object.entries(group.names).flatMap(([id, name]) => {
+        const command = byId.get(id);
+        const keys = command?.shortcut;
+        if (!command || !keys) return [];
+        const text = [name, command.title, ...(command.words ?? []), keys, group.name]
+          .join(" ")
+          .toLocaleLowerCase();
+        return words.every((word) => text.includes(word)) ? [{ name, keys, command }] : [];
+      }),
+    }))
+    .filter((group) => group.shortcuts.length > 0);
+}

@@ -1,0 +1,318 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { otherComputersFeature } from "./computers.ts";
+import { forgeSignInFeature, forgeToolFeature } from "./forge-sign-in.ts";
+import { gitHubRepositoriesFeature } from "./github-repositories.ts";
+import {
+  guestLoansFeature,
+  guestNoticesFeature,
+  guestsFeature,
+  guestsOutsideFeature,
+} from "./guests.ts";
+import { changeNoticesFeature } from "./notifications.ts";
+import { computerLinksFeature } from "./computer-links.ts";
+import { hubFeature, hubMcpFeature, hubReachFeature } from "./hub.ts";
+import { missionsFeature } from "./missions.ts";
+import { imageReadFeature } from "./images.ts";
+import { sessionPortsFeature } from "./ports.ts";
+import type { Hello } from "./messages.ts";
+import { skillsFeature } from "./commands.ts";
+import { fileNamesFeature } from "./files.ts";
+import { goingBackFeature } from "./going-back.ts";
+import { conversationSearchFeature } from "./session-search.ts";
+import { buildFilesFeature } from "./build-files.ts";
+import { buildsFeature } from "./builds.ts";
+import { proofsFeature } from "./proofs.ts";
+import { deviceInputFeature } from "./device-input.ts";
+import { deviceToolsFeature } from "./device-tools.ts";
+import {
+  deviceMakeFeature,
+  devicePairFeature,
+  devicePhonesFeature,
+  devicesFeature,
+  deviceStartFeature,
+  deviceUseFeature,
+} from "./devices.ts";
+import { diagnosticsFeature } from "./diagnostics.ts";
+import { recordFeature } from "./record.ts";
+import { recordReceiverFeature } from "./record-receiver.ts";
+import { projectChoicesFeature } from "./project-choices.ts";
+import { projectPlacesFeature } from "./project-places.ts";
+import { sharedProjectsFeature } from "./shared-projects.ts";
+import { keepRunsFeature } from "./sessions.ts";
+import { sideChatsFeature } from "./side-chats.ts";
+import { terminalReadFeature } from "./terminals.ts";
+import { savedSettingsFeature } from "./settings-sync.ts";
+import { speechRecommendationFeature } from "./speech-recommendation.ts";
+
+/**
+ * The protocol major version. Two peers can talk when theirs are equal. It goes up only for a
+ * change that cannot be made by growth alone.
+ */
+export const protocolMajor = 1;
+
+export const phoneDoorFeature = "phoneDoor";
+export const newFolderFeature = "new-folder";
+export const gitFoldersFeature = "git-folders";
+export const queueEditsFeature = "queue-edits";
+export const sayInsteadFeature = "say-instead";
+export const goOnFeature = "go-on";
+export const sessionsGoOnFeature = "sessions-go-on";
+export const messageKeysFeature = "message-keys";
+export const changedVariablesFeature = "changed-variables";
+export const changedSettingsFeature = "changed-settings";
+export const queueActionsFeature = "queue-actions";
+
+/**
+ * The feature flags this version supports and announces in its hello. A feature is used on a
+ * connection only when both sides announced it.
+ */
+export const supportedFeatures: readonly string[] = [
+  "dictation",
+  "schedule-checks",
+  "project-icons",
+  "dictation-engines",
+  "audio-attachments",
+  "favorites",
+  "read-aloud",
+  "automation-notifications",
+  "session-links",
+  "phones",
+  "timeline-edits",
+  forgeSignInFeature,
+  forgeToolFeature,
+  savedSettingsFeature,
+  newFolderFeature,
+  otherComputersFeature,
+  gitFoldersFeature,
+  gitHubRepositoriesFeature,
+  hubFeature,
+  hubMcpFeature,
+  computerLinksFeature,
+  recordFeature,
+  diagnosticsFeature,
+  recordReceiverFeature,
+  guestsFeature,
+  guestNoticesFeature,
+  guestLoansFeature,
+  changeNoticesFeature,
+  conversationSearchFeature,
+  speechRecommendationFeature,
+  sayInsteadFeature,
+  sharedProjectsFeature,
+  sideChatsFeature,
+  queueEditsFeature,
+  queueActionsFeature,
+  devicesFeature,
+  deviceInputFeature,
+  deviceUseFeature,
+  deviceStartFeature,
+  deviceMakeFeature,
+  devicePhonesFeature,
+  devicePairFeature,
+  deviceToolsFeature,
+  buildsFeature,
+  buildFilesFeature,
+  proofsFeature,
+  fileNamesFeature,
+  messageKeysFeature,
+  goOnFeature,
+  sessionsGoOnFeature,
+  projectPlacesFeature,
+  skillsFeature,
+  projectChoicesFeature,
+  goingBackFeature,
+  keepRunsFeature,
+  missionsFeature,
+];
+
+/**
+ * A phone that announces it sends back the fields of `agentPreferences` that it does not know. An
+ * earlier phone leaves them out, and with them the variables.
+ */
+export const agentFieldsFeature = "agent-fields";
+/** The `app.name` in the hello of the Android app. */
+export const androidAppName = "whaleshark-android";
+
+/**
+ * The feature flags a server announces. `dictation`: it transcribes speech, with the
+ * `dictation.*` methods. `project-icons`: it answers `projects.icon`.
+ * `dictation-engines`: `dictation.begin` takes `engine` and `terms`. `audio-attachments`: it stores
+ * recordings, attachments of the kind `audio`, and answers `attachments.read`; without the flag in
+ * use, it shows a recording to the client as a `file`. `favorites`: it keeps
+ * the starred models, with the `favorites.*` methods and the directory entity of that kind.
+ * `read-aloud`: it reads text aloud with the `readAloud.*` methods. `automation-notifications`: it
+ * also notifies when an automation's run fails, with a notification that names the automation in
+ * place of a session. `session-links`: a session holds several pull requests and issues, with the
+ * `links.*` methods and `links` in its directory entity. `phones`: it lets phones in with a code,
+ * with the `phones.*` methods. `phone-names`: a phone tells it its name with `phones.introduce`.
+ * `visualChecks`: it may ask the client to draw a visual out of sight,
+ * with the client method `visual.check`. `grown-items`: to a client that also announces it, a
+ * `timeline.changed` event sends only the text added to an item, in `grown`.
+ * `timeline-edits`: it answers `timeline.edits`. `agent-fields`: it keeps
+ * the variables of agents when a phone without the flag saves `agentPreferences`. `phoneDoor`: with
+ * `portForwardStreams` also in use, a client may open streams to the SSH server for phones, and
+ * `phones.pair` takes `door`.
+ * `github-sign-in`: it signs in to GitHub with `forge.signIn`. `github-tool`: that also
+ * downloads GitHub's tool where it is missing, and says how far it is. `saved-settings`: it keeps a copy of
+ * the settings that follow a person, with the `savedSettings.*` methods. `new-folder`: it makes the
+ * folder of a new project with `projects.create`. `other-computers`: it tells how other devices reach
+ * its computer and carries requests for access, with the `computers.*` and `access.*` methods and
+ * `phones.letIn`. `git-folders`: it finds repositories with `folders.repositories`.
+ * `github-repositories`: it lists the repositories on GitHub with `forge.repositories` and
+ * `projects.repositories`, and `projects.clone` chooses the folder. `hub`: it can
+ * collect the notices of the person's other computers, or hand its own over, with the `hub.*` methods.
+ * `hub-mcp`: it runs MCP servers for the others as the hub, and uses the ones of its hub.
+ * `hub-reach`: it takes `hub.reach`, and with `portForwardStreams` also in use, a client of the hub
+ * may open streams to the SSH servers of the computers that joined.
+ * `image-read`: it gives images of messages, files and changes with `images.read`.
+ * `session-ports`: it lists the ports of a session's programs with `ports.list`, and a stream reaches
+ * programs that listen on `::1` only.
+ * `record`: it takes what an app measured with `record.add`, and gives its record with
+ * `record.export`.
+ * `diagnostics`: it says what was slow or failed with `record.report`.
+ * `queue-edits`: it changes a queued message in its place with `sessions.editQueued`.
+ * `say-instead`: an answer that refuses an approval may carry what to do instead.
+ * `go-on`: `sessions.goOn` continues one session after its usage limit resets.
+ * `sessions-go-on`: it writes down what a stop cuts off, so that every session goes on after a
+ * restart, and an update need not wait for the sessions.
+ * `message-keys`: `sessions.send` takes `key`, so that a message sent twice arrives once.
+ * `changed-variables`: `projects.setVariables` takes `changed`, so that two apps can change
+ * different variables at once. `changed-settings`: `settings.update` takes `changed` for its lists.
+ * `queue-actions`: it moves, sends and puts back queued messages with `sessions.moveQueued`,
+ * `sessions.sendQueued` and `sessions.restoreQueued`.
+ * `record-receiver`: it can send its record to a receiver of the person, with the methods
+ * `record.receiver`, `record.setReceiver`, `record.removeReceiver` and `record.testReceiver`.
+ * `guests`: as the hub it lets a guest watch one session in a browser, with the `guests.*` methods.
+ * `guest-notices`: it also notifies when a link was made or links were switched on, with a
+ * notification that names neither a session nor an automation.
+ * `guest-loans`: it lends its sessions to its hub with `guests.lend`, and as the hub it lets guests
+ * watch what other computers lend.
+ * `guests-outside`: it lets guests in from outside of its computer once a person chose that with
+ * `guests.outside`.
+ * `change-notices`: it also notifies when a device was let in, the hub was changed or an MCP server
+ * was shared through the hub, with a notification that names the change.
+ * `conversation-search`: it finds words inside conversations with `sessions.search`.
+ * `dictation-recommend`: it says which speech model suits a person with `dictation.recommend`.
+ * `shared-projects`: it tells which projects are the same on several computers, shares their name
+ * and how their sessions start, and gets one from another computer with `projects.bring`.
+ * `side-chats`: it keeps a chat beside a session, with the `sideChats.*` methods, for agents whose
+ * capabilities have `sideChat`.
+ * `terminal-read`: it gives the lines of a terminal as text with `terminals.read`.
+ * `devices`: it lists emulators and shows their screens with the `devices.*` methods.
+ * `device-input`: it takes touches, keys and text for a device that it shows.
+ * `device-use`: it says which agent acts on a device, and takes `devices.giveBack`.
+ * `device-start`: it starts and stops emulators, and says so in `DeviceList.emulators`.
+ * `device-make`: it makes, changes and deletes emulators of its own.
+ * `device-phones`: it lists real phones too.
+ * `device-pair`: it pairs with a phone by the code that the phone shows, with `devices.pair`.
+ * `device-tools`: it installs the tools for devices with `devices.installTools`.
+ * `builds`: its agents offer builds, and it opens them on devices with `devices.openBuild`.
+ * `build-files`: it sends the file of a build with `builds.read`.
+ * `proofs`: its agents show their work as items of the kind `proof`. To a client without it, such an
+ * item is a notice with its title and advice.
+ * `file-names`: it says which files the names in a text mean with `files.locate`.
+ * `project-places`: it says where projects may come from with `projects.places`, looks up one
+ * repository with `forge.repository`, has the setting `projectsFolder`, and asks about trust only
+ * for a folder that holds something an agent reads by itself.
+ * `skills`: it finds the skills of an agent before it starts with `skills.list`.
+ * `project-choices`: a project keeps the agent, model and permission mode of its new sessions and its
+ * icon, with `projects.setChoices` and `projects.icons`.
+ * `going-back`: it answers `sessions.points`, `sessions.goBack`, `sessions.undoGoBack` and
+ * `sessions.copy`, and `sessions.send` takes `replaces`.
+ * `keep-runs`: `sessions.keep` puts a session that a run started among the sessions of the person.
+ * `missions`: it keeps streams of work with a coordinator, with the `missions.*` methods and the
+ * directory entity `mission`. A client that announces it shows their sessions inside them.
+ */
+export const serverFeatures: readonly string[] = [
+  "dictation",
+  "portForwardStreams",
+  "schedule-checks",
+  "clientRequests",
+  "browserActions",
+  "project-icons",
+  "dictation-engines",
+  "audio-attachments",
+  "favorites",
+  "read-aloud",
+  "automation-notifications",
+  "session-links",
+  "phones",
+  "phone-names",
+  "visualChecks",
+  "grown-items",
+  "timeline-edits",
+  agentFieldsFeature,
+  phoneDoorFeature,
+  forgeSignInFeature,
+  forgeToolFeature,
+  savedSettingsFeature,
+  newFolderFeature,
+  otherComputersFeature,
+  gitFoldersFeature,
+  gitHubRepositoriesFeature,
+  hubFeature,
+  hubMcpFeature,
+  computerLinksFeature,
+  hubReachFeature,
+  imageReadFeature,
+  sessionPortsFeature,
+  recordFeature,
+  diagnosticsFeature,
+  queueEditsFeature,
+  messageKeysFeature,
+  changedVariablesFeature,
+  changedSettingsFeature,
+  queueActionsFeature,
+  recordReceiverFeature,
+  guestsFeature,
+  guestNoticesFeature,
+  guestLoansFeature,
+  guestsOutsideFeature,
+  changeNoticesFeature,
+  conversationSearchFeature,
+  speechRecommendationFeature,
+  sayInsteadFeature,
+  sharedProjectsFeature,
+  sideChatsFeature,
+  terminalReadFeature,
+  devicesFeature,
+  deviceInputFeature,
+  deviceUseFeature,
+  deviceStartFeature,
+  deviceMakeFeature,
+  devicePhonesFeature,
+  devicePairFeature,
+  deviceToolsFeature,
+  buildsFeature,
+  buildFilesFeature,
+  proofsFeature,
+  fileNamesFeature,
+  goOnFeature,
+  sessionsGoOnFeature,
+  projectPlacesFeature,
+  skillsFeature,
+  projectChoicesFeature,
+  goingBackFeature,
+  keepRunsFeature,
+  missionsFeature,
+];
+
+/** Whether two peers can talk: only their major versions are compared. */
+export function compatible(
+  ours: Pick<Hello, "protocol">,
+  theirs: Pick<Hello, "protocol">,
+): boolean {
+  return ours.protocol === theirs.protocol;
+}
+
+/**
+ * The feature flags in use on a connection: those both hellos announced, in the order of `ours`.
+ * A flag only one side announced, such as one this side does not know, is not in use.
+ */
+export function featuresInUse(
+  ours: Pick<Hello, "features">,
+  theirs: Pick<Hello, "features">,
+): string[] {
+  const announced = new Set(theirs.features);
+  return [...new Set(ours.features)].filter((feature) => announced.has(feature));
+}

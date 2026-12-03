@@ -1,0 +1,420 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.runtime.*
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.connection.cutMessage
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.saved.SavedPrompt
+import io.github.wilsonwan.whaleshark.sessions.SessionResult
+import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+
+internal class MessageInput(
+    private val machine: MachineSessions,
+    private val key: DraftKey,
+    private val editable: () -> Boolean,
+    private val uploadAgent: () -> String?,
+    private val project: () -> String?,
+    private val target: (Connected) -> SuggestionTarget?,
+) {
+    val draft
+        get() = machine.drafts[key]
+
+    private var revision by mutableIntStateOf(0)
+    var attachmentErrors by mutableStateOf(emptyList<String>())
+        private set
+
+    fun invalidatePicker() {
+        revision++
+        attachmentErrors = emptyList()
+    }
+
+    fun report(error: String) {
+        attachmentErrors = listOf(error)
+    }
+
+    fun attachmentTarget(): AttachmentTarget? {
+        if (!machine.scope.isActive || !editable() || machine.drafts.sending(key)) return null
+        val connection = machine.connection ?: return null
+        val location = target(connection) ?: return null
+        val agent = machine.agents.agent(connection, location.agent ?: return null) ?: return null
+        if (!agent.files && !agent.images) return null
+        return AttachmentTarget(this, connection, location, agent, draft, revision)
+    }
+
+    fun current(shown: AttachmentTarget) =
+        machine.connection === shown.connection && shown == attachmentTarget()
+
+    fun attach(shown: AttachmentTarget, files: List<PickedFile>, errors: List<String>) {
+        if (!current(shown)) {
+            files.forEach { it.release() }
+            return
+        }
+        invalidatePicker()
+        if (machine.closing()) {
+            files.forEach { it.release() }
+            attachmentErrors = listOf(CLOSING)
+            return
+        }
+        val accepted = draft.chips.toMutableList()
+        val messages = errors.toMutableList()
+        for (file in files) {
+            val chip = UploadChip(file)
+            val reason = chip.rejection(accepted, shown.agent)
+            if (reason == null) accepted.add(chip)
+            else {
+                messages.add(cutMessage("$reason ${chip.name}"))
+                chip.discard()
+            }
+        }
+        val added = accepted.drop(draft.chips.size)
+        if (added.isNotEmpty()) {
+            dismiss()
+            val updated = draft.withChips(accepted)
+            machine.drafts[key] = updated
+            if (draft === updated)
+                added.forEach { it.upload(machine, shown.connection, uploadAgent) }
+            else {
+                added.forEach(UploadChip::discard)
+                messages.add("All draft slots are busy. Try again.")
+            }
+        }
+        attachmentErrors = messages
+    }
+
+    fun retry(shown: AttachmentTarget, chip: UploadChip) {
+        if (!current(shown) || chip !in draft.chips || chip.state !is ChipState.Failed) return
+        if (machine.closing()) {
+            attachmentErrors = listOf(CLOSING)
+            return
+        }
+        val problem = chip.rejection(draft.chips - chip, shown.agent)
+        attachmentErrors =
+            if (problem == null) emptyList() else listOf(cutMessage("$problem ${chip.name}"))
+        if (problem == null) chip.upload(machine, shown.connection, uploadAgent)
+    }
+
+    fun remove(shown: Draft, chip: UploadChip) {
+        if (!editable() || machine.drafts.sending(key) || draft !== shown || chip !in shown.chips)
+            return
+        dismiss()
+        attachmentErrors = emptyList()
+        machine.drafts[key] = shown.withChips(shown.chips - chip)
+    }
+
+    fun remove(shown: Draft, excerpt: Excerpt) {
+        if (!editable() || machine.drafts.sending(key) || draft !== shown) return
+        machine.drafts[key] = shown.withExcerpts(shown.excerpts - excerpt)
+    }
+
+    fun moveCaret(index: Int) {
+        selection = TextRange(index)
+        composition = null
+    }
+
+    private var selection by mutableStateOf<TextRange?>(null)
+    private var composition by mutableStateOf<TextRange?>(null)
+    val value
+        get() = TextFieldValue(draft.text, selection ?: TextRange(draft.text.length), composition)
+
+    var focused by mutableStateOf(false)
+        private set
+
+    private class Opening(
+        val connection: Connected,
+        val target: SuggestionTarget,
+        var word: Word,
+        var draft: Draft,
+    ) {
+        var known: KnownNames? = null
+    }
+
+    @Volatile private var open: Opening? = null
+    var suggestions by mutableStateOf<Suggestions?>(null)
+        private set
+
+    private var commandJob: Job? = null
+    private var fileJob: Job? = null
+    @Volatile private var nextStart = machine.clock.markNow()
+
+    /** A sign that waits for the focus, without which nothing is listed. */
+    private var begun: Char? = null
+
+    /** Writes the sign that lists the files of the project, or the skills, once in the box. */
+    fun begin(sign: Char) {
+        begun = sign
+        if (focused) writeBegun()
+    }
+
+    private fun writeBegun() {
+        val sign = begun ?: return
+        begun = null
+        replace(value.selection.min, value.selection.max, "$sign", " ")
+    }
+
+    /** Puts [text] where the caret is, on lines of its own. */
+    fun putIn(text: String) = replace(value.selection.min, value.selection.max, text, "\n")
+
+    private fun replace(start: Int, end: Int, text: String, gap: String) {
+        val before = draft.text.take(start)
+        val after = draft.text.drop(end)
+        val head = before + (if (before.lastOrNull()?.space() == false) gap else "") + text
+        val tail = (if (after.firstOrNull()?.space() == false) gap else "") + after
+        change(TextFieldValue(head + tail, TextRange(head.length)))
+    }
+
+    /** The saved prompts, which a slash lists too. */
+    var prompts by mutableStateOf(emptyList<SavedPrompt>())
+
+    private val listed
+        get() =
+            machine.connection?.let { connection -> target(connection)?.let { connection to it } }
+
+    val listsFiles
+        get() = listed != null
+
+    val listsSkills
+        get() = listed?.let { (connection, target) -> hasSkills(connection, target) } == true
+
+    private fun hasSkills(connection: Connected, target: SuggestionTarget) =
+        target.agent != null &&
+            (SKILLS in connection.features || reportsCommands(connection, target))
+
+    private fun reportsCommands(connection: Connected, target: SuggestionTarget) =
+        target.files is FileTarget.Session &&
+            target.agent != null &&
+            machine.agents.agent(connection, target.agent)?.commands == true
+
+    fun focus(active: Boolean) {
+        focused = active
+        if (active) writeBegun()
+        if (!active) {
+            composition = null
+            fileJob?.cancel()
+            dismiss()
+        }
+    }
+
+    fun dismiss() {
+        open = null
+        suggestions = null
+        commandJob?.cancel()
+    }
+
+    private fun live(connection: Connected, word: Word): SuggestionTarget? {
+        if (!focused || !editable() || !machine.scope.isActive || machine.connection !== connection)
+            return null
+        val current = target(connection) ?: return null
+        return current.takeIf { !word.slash || prompts.isNotEmpty() || hasSkills(connection, it) }
+    }
+
+    private fun current(read: Opening) =
+        open === read &&
+            draft === read.draft &&
+            live(read.connection, read.word) == read.target &&
+            value.word() == read.word
+
+    fun validate() {
+        val read = open ?: return
+        if (!current(read)) {
+            fileJob?.cancel()
+            dismiss()
+        }
+    }
+
+    fun edit(text: String) {
+        if (editable()) {
+            invalidatePicker()
+            machine.drafts[key] = draft.edit(text, ProtocolLimits.MAX_MESSAGE_LENGTH)
+        }
+    }
+
+    var pastedKey by mutableStateOf<PastedKey?>(null)
+        private set
+
+    /** Takes an edit from the text field, where a pasted key opens [pastedKey] instead. */
+    fun type(next: TextFieldValue) {
+        val paste = pasteBetween(value, next)
+        val match = paste?.let { matchKey(it.text) }
+        val project = project()
+        if (paste == null || match == null || project == null || !editable() || pastedKey != null)
+            return change(next)
+        dismiss()
+        pastedKey = PastedKey(match, project, paste)
+    }
+
+    fun projectVariables(id: String) =
+        machine.link.directory.snapshot.value.project(id)?.variables.orEmpty()
+
+    fun dismissKey(shown: PastedKey) {
+        if (pastedKey === shown && !shown.saving) pastedKey = null
+    }
+
+    fun pasteAsIs(shown: PastedKey) {
+        if (pastedKey !== shown || shown.saving) return
+        pastedKey = null
+        insert(shown.paste, shown.paste.text)
+    }
+
+    fun storeKey(shown: PastedKey) {
+        if (pastedKey !== shown || shown.saving || !shown.validName) return
+        val connection = machine.connection
+        if (connection == null) {
+            shown.error = "Connect to the machine to store the key."
+            return
+        }
+        val name = shown.name
+        shown.saving = true
+        shown.error = null
+        machine.scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            val result =
+                try {
+                    machine.actions.write(connection) {
+                        saveSecret(shown.project, name, shown.match.key)
+                    }
+                } finally {
+                    shown.saving = false
+                }
+            when (result) {
+                is SessionResult.Success ->
+                    if (pastedKey === shown) {
+                        pastedKey = null
+                        insert(shown.paste, "\$$name")
+                    }
+                is SessionResult.Failure -> shown.error = result.projectMessage()
+                null -> shown.error = "The connection changed. Try again."
+            }
+        }
+    }
+
+    private fun insert(paste: Paste, text: String) {
+        val current = value
+        val unchanged = current.text == paste.into
+        val start = if (unchanged) paste.start else current.selection.min
+        val end = if (unchanged) paste.end else current.selection.max
+        change(
+            TextFieldValue(
+                current.text.replaceRange(start, end, text),
+                TextRange(start + text.length),
+            )
+        )
+    }
+
+    fun change(next: TextFieldValue) {
+        if (!editable()) return
+        val previous = value
+        if (next.text != previous.text) {
+            edit(next.text)
+            if (draft.text != next.text) return dismiss()
+        }
+        selection = next.selection
+        composition = next.composition
+        if (previous.text == next.text && previous.selection == next.selection) return
+        val word = next.word() ?: return dismiss()
+        val connection = machine.connection ?: return dismiss()
+        val target = live(connection, word) ?: return dismiss()
+        val old = open
+        if (
+            old != null &&
+                old.connection === connection &&
+                old.target == target &&
+                old.word.slash == word.slash
+        ) {
+            val sameQuery = old.word.start == word.start && old.word.query == word.query
+            if (sameQuery || word.slash) {
+                old.word = word
+                old.draft = draft
+                if (!sameQuery) showCommands(old)
+                return
+            }
+        } else dismiss()
+        val before = suggestions
+        val read = Opening(connection, target, word, draft)
+        open = read
+        if (word.slash) {
+            showCommands(read)
+            commandJob =
+                machine.scope.launch {
+                    if (!current(read)) return@launch
+                    val known = known(connection, target)
+                    if (current(read)) {
+                        read.known = known
+                        showCommands(read)
+                    }
+                }
+        } else if (
+            word.query.codePointCount(0, word.query.length) > ProtocolLimits.MAX_FIND_QUERY_LENGTH
+        ) {
+            suggestions = Suggestions(FILES_TITLE, message = "No file matches.")
+        } else {
+            suggestions = before.narrowed(word.query)
+            if (fileJob?.isActive != true) fileJob = machine.scope.launch { search() }
+        }
+    }
+
+    private fun showCommands(read: Opening) {
+        val known = read.known
+        suggestions =
+            if (known != null) known.matches(prompts, read.word.query)
+            else if (read.word.query.isEmpty()) Suggestions(SKILLS_TITLE, loading = true) else null
+    }
+
+    private suspend fun known(connection: Connected, target: SuggestionTarget) = coroutineScope {
+        val session = (target.files as? FileTarget.Session)?.id
+        val skills =
+            if (target.agent == null || SKILLS !in connection.features) null
+            else async { machine.actions.skills(connection, target.agent, target.files) }
+        val commands =
+            if (session == null || !reportsCommands(connection, target)) null
+            else async { machine.actions.commands(connection, session) }
+        val listed = skills?.await()
+        val reported = commands?.await()
+        KnownNames(
+            (listed as? SessionResult.Success)?.value.orEmpty(),
+            (reported as? SessionResult.Success)?.value?.commands.orEmpty(),
+            listOf(listed, reported).firstNotNullOfOrNull {
+                (it as? SessionResult.Failure)?.message
+            },
+        )
+    }
+
+    private suspend fun search() {
+        while (true) {
+            delay(-nextStart.elapsedNow())
+            val read = open ?: return
+            if (!current(read) || read.word.slash || suggestions?.loading != true) return
+            val result =
+                machine.actions.files(read.connection, read.target.files, read.word.query) {
+                    if (open !== read || !nextStart.hasPassedNow()) return@files false
+                    nextStart = machine.clock.markNow() + 150.milliseconds
+                    true
+                } ?: continue
+            if (current(read)) {
+                suggestions =
+                    when (result) {
+                        is SessionResult.Failure ->
+                            Suggestions(FILES_TITLE, message = result.message)
+                        is SessionResult.Success -> result.value.matches()
+                    }
+                return
+            }
+            if (open === read) return
+        }
+    }
+
+    fun pick(shown: Suggestions, row: Suggestion) {
+        val read = open ?: return
+        if (shown !== suggestions || row !in shown.rows || !current(read)) return
+        val word = read.word
+        dismiss()
+        change(draft.text.with(word, row))
+    }
+}

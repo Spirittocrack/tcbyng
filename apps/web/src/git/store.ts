@@ -1,0 +1,875 @@
+import { editDraft, publishMemory, type PublishEdits, type SavedDraft } from "./publish-memory";
+import { pullRequestReads } from "./pull-request-reads";
+import {
+  diagnostic,
+  initialDraft,
+  offerPublish,
+  publishAvailability,
+  publishFields,
+  validBase,
+  type PublishDraft,
+  type PullRequestState,
+} from "./publish";
+import { errorCode } from "@whaleshark/protocol";
+import type { Failure, Outcome } from "../sessions";
+import { getCommitDraft, setCommitDraft } from "./drafts";
+import {
+  commitAvailability,
+  committedText,
+  diffContent,
+  fetchAvailability,
+  fetchedText,
+  fileLists,
+  leftOutPaths,
+  nothingToCommit,
+  pathsOf,
+  pullAvailability,
+  pulledText,
+  pushAvailability,
+  pushedText,
+  writeAvailability,
+  type DiffContent,
+  type FileRow,
+  type Moment,
+} from "./model";
+import type {
+  DiffRequest,
+  GitRepository,
+  GitSource,
+  GitStatus,
+  Published,
+  Suggestion,
+  WriteResult,
+} from "./source";
+
+export type WriteAction =
+  | "stage"
+  | "unstage"
+  | "commit"
+  | "fetch"
+  | "pull"
+  | "push"
+  | "publish"
+  | "branch";
+
+export type StatusState =
+  | { kind: "loading" }
+  | { kind: "shown"; status: GitStatus }
+  | { kind: "failed"; failure: Failure; lastShown: GitStatus | null };
+
+export type DiffState =
+  | { kind: "none" }
+  | { kind: "loading" }
+  | { kind: "shown"; content: Exclude<DiffContent, { kind: "no-change" }> }
+  | { kind: "no-change" }
+  | { kind: "failed"; failure: Failure };
+
+/** A new `id` makes a screen reader announce the same text again. */
+export interface NoticeLine {
+  id: number;
+  text: string;
+  failed: boolean;
+}
+
+export type SuggestionState =
+  | { kind: "waiting" }
+  | { kind: "ready"; value: Suggestion }
+  | { kind: "failed"; message: string }
+  | { kind: "unsupported" };
+
+export interface GitSnapshot extends PullRequestState {
+  readingConnection?: number | null;
+  form: SavedDraft | null;
+  suggestion: SuggestionState | null;
+  publishFailure: NoticeLine | null;
+  status: StatusState;
+  running: WriteAction | null;
+  notice: NoticeLine | null;
+  commitFailure: NoticeLine | null;
+  message: string;
+  /** Whether a text for the commit is being written. */
+  writing: boolean;
+  /** False when this server cannot write the text or start a branch. */
+  writes: boolean;
+  /** What the person typed and a written text took the place of. */
+  replaced: string | null;
+  /** Whether the branch has files that the main branch has not. Null until that is known. */
+  differs: boolean | null;
+  chosen: FileRow | null;
+  diff: DiffState;
+}
+
+export interface GitStore {
+  subscribe: (listener: () => void) => () => void;
+  getSnapshot: () => GitSnapshot;
+  /**
+    Called while the view is shown. It reads the status now, and until the returned function
+    is called it reads again when the window gains focus and when the app connects again.
+    A view that does not show the commit message says so, and none is written for it.
+  */
+  attach: (options?: { showsMessage: boolean }) => () => void;
+  isAttached: () => boolean;
+  /** A turn that ends reads the status again. */
+  observeSession: (agentRunning: boolean) => void;
+  /** Reads the status again. A message is written only while an attached view shows it. */
+  refresh: () => void;
+  /** Reads the status again after a failed read, showing it as loading. */
+  retry: () => void;
+  afterFirstRead: () => Promise<void>;
+  setMessage: (text: string) => void;
+  choose: (row: FileRow | null) => void;
+  readPullRequest: (reason: "directory" | "force" | "retry") => void;
+  canPublish: () => boolean;
+  canRefreshPullRequest: () => boolean;
+  openPublish: () => void;
+  generate: (confirmed?: PublishEdits) => Promise<void>;
+  editPublish: (fields: Partial<PublishDraft>) => void;
+  cancelPublish: () => void;
+  acknowledgePublish: () => void;
+  publish: () => Promise<void>;
+  retryDiff: () => void;
+  stage: (row: FileRow) => Promise<void>;
+  unstage: (row: FileRow) => Promise<void>;
+  stageAll: () => Promise<void>;
+  unstageAll: () => Promise<void>;
+  /** Stages the files that all leaves out, with every other change when nothing is staged. */
+  includeLeftOut: () => Promise<void>;
+  /** Writes the text of the commit again, also over what the person typed. */
+  writeMessage: () => Promise<void>;
+  undoWritten: () => void;
+  /** Commits what is staged, or every change when nothing is. */
+  commit: () => Promise<void>;
+  commitAndPush: () => Promise<void>;
+  /** Commits, pushes and opens the pull request, with a written title and description. */
+  publishNow: () => Promise<void>;
+  startBranch: () => Promise<void>;
+  fetch: () => Promise<void>;
+  pull: () => Promise<void>;
+  push: () => Promise<void>;
+  dispose: () => void;
+}
+
+const loadingStatus: StatusState = { kind: "loading" };
+
+export function createGitStore(source: GitSource, session: string): GitStore {
+  const machine = source.machine();
+  const { memory, save } = publishMemory(source, session);
+  let snapshot: GitSnapshot = {
+    suggestion: memory.formState === "unsupported" ? { kind: "unsupported" } : null,
+    form: memory.formState === "closed" ? null : memory.draft,
+    publishFailure: null,
+    reading: null,
+    account: null,
+    readError: null,
+    status: loadingStatus,
+    running: memory.pending?.action ?? null,
+    notice: null,
+    commitFailure: null,
+    message: getCommitDraft(session),
+    writing: false,
+    writes: true,
+    replaced: null,
+    differs: null,
+    chosen: null,
+    diff: { kind: "none" },
+  };
+  const listeners = new Set<() => void>();
+  const waiting = new Set<() => void>();
+  let disposed = false;
+  let refusedFor: string | null = null;
+  let attached = 0;
+  let removeListeners: (() => void) | null = null;
+  let agentWasRunning: boolean | null = null;
+  let connectionSeen: number | null = null;
+
+  let statusClock = 0;
+  let appliedStatusTime = 0;
+  let reading = false;
+  let readAgain = false;
+  let diffStamps = 0;
+  let noticeIds = 0;
+  let typed = snapshot.message !== "";
+  let edits = 0;
+  let textWanted = false;
+  let messageViews = 0;
+  let comparedAt = 0;
+
+  function comparisonChanged(patch: Partial<GitSnapshot>) {
+    if (patch.form && patch.form.base !== snapshot.form?.base) return true;
+    if (patch.reading && patch.reading.branch !== snapshot.reading?.branch) return true;
+    if (patch.status?.kind !== "shown") return false;
+    const before = repository();
+    const after = patch.status.status.repository;
+    return (
+      !before ||
+      !after ||
+      before.branch !== after.branch ||
+      nothingToCommit(before) !== nothingToCommit(after)
+    );
+  }
+
+  function set(patch: Partial<GitSnapshot>) {
+    if (
+      snapshot.suggestion &&
+      snapshot.suggestion.kind !== "unsupported" &&
+      (patch.running === "publish" || comparisonChanged(patch))
+    )
+      patch.suggestion = null;
+    snapshot = { ...snapshot, ...patch };
+    if (refusedFor !== null && patch.status?.kind === "shown") withdrawStaleRefusal();
+    for (const listener of listeners) listener();
+    if (snapshot.status.kind !== "loading") {
+      for (const resolve of waiting) resolve();
+    }
+  }
+
+  function withdrawStaleRefusal() {
+    const current = repository();
+    const availability = current && commitAvailability(current, snapshot.message, moment());
+    if (availability && !availability.enabled && availability.reason === refusedFor) return;
+    refusedFor = null;
+    snapshot = { ...snapshot, commitFailure: null };
+  }
+
+  const noticeLine = (text: string, failed: boolean): NoticeLine => ({
+    id: ++noticeIds,
+    text,
+    failed,
+  });
+
+  const shownStatus = (): GitStatus | null =>
+    snapshot.status.kind === "shown" ? snapshot.status.status : null;
+
+  const repository = (): GitRepository | null => shownStatus()?.repository ?? null;
+
+  const moment = (): Moment => ({
+    connected: source.connection() !== null,
+    running: snapshot.running !== null,
+  });
+
+  const reads = pullRequestReads(
+    source,
+    session,
+    () => snapshot,
+    (patch) => set(patch.reading ? { ...patch, readingConnection: source.connection() } : patch),
+  );
+
+  function showPublishResult(onAttach = false) {
+    const result = memory.result;
+    if (disposed || !attached || machine !== source.machine() || !result) return;
+    if (result.ok) {
+      reads.invalidate(true);
+      const { created, pullRequest, pushed } = result.value;
+      const text = `${created ? "Opened" : "Pushed to"} #${pullRequest.number}.`;
+      set({
+        running: null,
+        form: null,
+        suggestion: null,
+        notice: noticeLine(text, false),
+        readError: null,
+        reading: {
+          branch: pushed.branch,
+          repository: null,
+          suggestedBase: null,
+          ...snapshot.reading,
+          linkedRepository: created ? null : snapshot.reading?.linkedRepository,
+          upstream: true,
+          pullRequest,
+        },
+      });
+    } else {
+      set({ running: null, publishFailure: noticeLine(diagnostic(result.failure.message), true) });
+      if (!result.failure.code && !onAttach) reads.request("show");
+    }
+    if (!onAttach && source.connection() !== null) requestRead();
+  }
+
+  if (memory.pending) {
+    const { action, done } = memory.pending;
+    void done.then(() => {
+      if (disposed || machine !== source.machine()) return;
+      if (action === "publish") showPublishResult();
+      else {
+        set({ running: null });
+        if (attached && source.connection() !== null) requestRead();
+      }
+    });
+  }
+
+  function canPublish() {
+    const repo = repository();
+    return (
+      !disposed &&
+      machine === source.machine() &&
+      !!repo &&
+      offerPublish(snapshot) &&
+      publishAvailability(repo, moment(), snapshot).enabled
+    );
+  }
+
+  const stopSuggestion = source.subscribeConnection(() => {
+    if (snapshot.suggestion && snapshot.suggestion.kind !== "unsupported")
+      set({ suggestion: null });
+  });
+
+  async function generate(confirmed: PublishEdits = {}) {
+    const repo = repository();
+    const { form, suggestion, running } = snapshot;
+    if (
+      disposed ||
+      machine !== source.machine() ||
+      source.connection() === null ||
+      !repo ||
+      !form ||
+      !validBase(form.base) ||
+      running === "publish" ||
+      suggestion?.kind === "waiting" ||
+      suggestion?.kind === "unsupported"
+    )
+      return;
+    const { base, commit } = publishFields(repo, form);
+    const request = { kind: "waiting" } as const;
+    set({ suggestion: request });
+    const result = await source.generate(session, {
+      ...(base ? { base } : {}),
+      includeChanges: !!commit,
+    });
+    const current = snapshot.form;
+    if (snapshot.suggestion !== request || !current) return;
+    if (!result.ok) {
+      if (result.failure.code === errorCode.unsupported) {
+        memory.formState = "unsupported";
+        set({ suggestion: { kind: "unsupported" } });
+      } else {
+        set({ suggestion: { kind: "failed", message: diagnostic(result.failure.message) } });
+      }
+      return;
+    }
+    const { title, body } = result.value;
+    const { edits } = current;
+    memory.draft = {
+      ...current,
+      ...(edits.title === confirmed.title ? { title } : {}),
+      ...(edits.body === confirmed.body ? { body } : {}),
+      ...(commit && !edits.message ? { message: title } : {}),
+    };
+    set({ form: memory.draft, suggestion: { kind: "ready", value: result.value } });
+  }
+
+  async function publish() {
+    const repo = repository();
+    const { form } = snapshot;
+    if (
+      disposed ||
+      source.machine() !== machine ||
+      !repo ||
+      !form ||
+      !publishAvailability(repo, moment(), snapshot, form).enabled
+    )
+      return;
+    await sendPublish(source.publish(session, publishFields(repo, form)));
+  }
+
+  async function sendPublish(pending: Promise<Outcome<Published>>) {
+    set({
+      running: "publish",
+      notice: null,
+      publishFailure: null,
+      commitFailure: null,
+    });
+    memory.pending = { action: "publish", done: pending };
+    save();
+    const result = await pending;
+    memory.pending = null;
+    memory.result = result;
+    if (result.ok) {
+      memory.formState = "closed";
+      memory.draft = null;
+    }
+    save();
+    showPublishResult();
+    return result;
+  }
+
+  function readDiff(row: FileRow, quiet: boolean) {
+    const staged = row.list === "staged";
+    const request: DiffRequest = {
+      path: row.path,
+      ...(staged && row.oldPath !== undefined ? { oldPath: row.oldPath } : {}),
+      side: staged ? "staged" : "unstaged",
+    };
+    const stamp = ++diffStamps;
+    if (!quiet) set({ diff: { kind: "loading" } });
+    void source.diff(session, request).then((outcome) => {
+      if (disposed || stamp !== diffStamps) return;
+      if (!outcome.ok) {
+        set({
+          diff:
+            outcome.failure.code === errorCode.notFound
+              ? { kind: "no-change" }
+              : { kind: "failed", failure: outcome.failure },
+        });
+        return;
+      }
+      const content = diffContent(outcome.value);
+      set({ diff: content.kind === "no-change" ? content : { kind: "shown", content } });
+    });
+  }
+
+  function reconcileChosen(status: GitStatus, patch: Partial<GitSnapshot>): FileRow | null {
+    const { chosen } = snapshot;
+    if (!chosen) return null;
+    if (status.repository === null) {
+      diffStamps++;
+      patch.chosen = null;
+      patch.diff = { kind: "none" };
+      return null;
+    }
+    const found = fileLists(status.repository)[chosen.list].find((row) => row.path === chosen.path);
+    if (!found) {
+      diffStamps++;
+      patch.diff = { kind: "no-change" };
+      return null;
+    }
+    patch.chosen = found;
+    return found;
+  }
+
+  function applyStatus(status: GitStatus, extra: Partial<GitSnapshot> = {}) {
+    const patch: Partial<GitSnapshot> = { ...extra, status: { kind: "shown", status } };
+    const toRead = reconcileChosen(status, patch);
+    set(patch);
+    if (toRead) readDiff(toRead, true);
+  }
+
+  function startRead() {
+    reading = true;
+    readAgain = false;
+    const sentAt = ++statusClock;
+    void source.status(session).then((outcome) => {
+      reading = false;
+      if (disposed) return;
+      if (sentAt > appliedStatusTime) {
+        appliedStatusTime = sentAt;
+        if (outcome.ok) {
+          applyStatus(outcome.value);
+          followStatus();
+        } else {
+          const { status } = snapshot;
+          const lastShown =
+            status.kind === "shown"
+              ? status.status
+              : status.kind === "failed"
+                ? status.lastShown
+                : null;
+          set({ status: { kind: "failed", failure: outcome.failure, lastShown } });
+        }
+      }
+      if (readAgain) startRead();
+    });
+  }
+
+  /** Reads and writes what the page needs of the changes that were just read. */
+  function followStatus() {
+    const repo = repository();
+    if (!repo) return;
+    if (nothingToCommit(repo)) void compare();
+    else if (textWanted && messageViews) void writeText();
+    textWanted = false;
+  }
+
+  async function compare() {
+    const stamp = ++comparedAt;
+    const outcome = await source.baseFiles(session);
+    if (disposed || stamp !== comparedAt || !outcome.ok) return;
+    const { base, files } = outcome.value;
+    const repo = repository();
+    const left = new Set(repo ? leftOutPaths(repo) : []);
+    set({ differs: base === null || files.some(({ path }) => !left.has(path)) });
+  }
+
+  async function writeText(asked = false) {
+    const repo = repository();
+    if (disposed || !repo || nothingToCommit(repo) || snapshot.writing || (typed && !asked)) return;
+    if (!snapshot.writes || source.connection() === null) return;
+    const before = edits;
+    set({ writing: true, ...(asked && { commitFailure: null }) });
+    const outcome = await source.writeMessage(session, repo.counts.staged > 0);
+    if (disposed) return;
+    if (!outcome.ok) {
+      const { code, message } = outcome.failure;
+      const writes = code !== errorCode.unknownMethod;
+      set({
+        writing: false,
+        writes,
+        ...(asked && writes && { commitFailure: noticeLine(message, true) }),
+      });
+      return;
+    }
+    const { message } = outcome.value;
+    if (before !== edits || message === "") return set({ writing: false });
+    const replaced = typed && snapshot.message !== message ? snapshot.message : null;
+    typed = false;
+    setCommitDraft(session, "");
+    set({ writing: false, message, replaced: replaced || null });
+  }
+
+  function editMessage(text: string) {
+    edits++;
+    typed = text !== "";
+    setCommitDraft(session, text);
+    set({ message: text, replaced: null, ...(refusedFor !== null && { commitFailure: null }) });
+    refusedFor = null;
+  }
+
+  function committed(message: string) {
+    if (getCommitDraft(session) === message) setCommitDraft(session, "");
+    if (disposed || snapshot.message !== message) return;
+    typed = false;
+    set({ message: "", replaced: null });
+    textWanted = true;
+    followStatus();
+  }
+
+  async function commit(succeeded: (value: { commit: string }) => string | null) {
+    const current = repository();
+    const { message } = snapshot;
+    const availability = current === null ? null : commitAvailability(current, message, moment());
+    if (availability && !availability.enabled && snapshot.running === null && !disposed) {
+      set({ commitFailure: noticeLine(availability.reason, true) });
+      refusedFor = availability.reason;
+      return false;
+    }
+    const all = current?.counts.staged === 0;
+    const outcome = await write(
+      "commit",
+      availability?.enabled === true,
+      async () => {
+        const staged = all ? await source.stage(session, { all: true }) : null;
+        return staged && !staged.ok ? staged : source.commit(session, message);
+      },
+      succeeded,
+    );
+    if (!outcome?.ok) return false;
+    committed(message);
+    return true;
+  }
+
+  async function publishNow() {
+    const repo = repository();
+    const { message } = snapshot;
+    if (disposed || !repo || !canPublish()) return;
+    const clean = nothingToCommit(repo);
+    const availability = clean ? null : commitAvailability(repo, message, moment());
+    if (availability && !availability.enabled) {
+      set({ commitFailure: noticeLine(availability.reason, true) });
+      refusedFor = availability.reason;
+      return;
+    }
+    const work = async (): Promise<Outcome<Published>> => {
+      const proposal = await source.generate(session, { includeChanges: !clean });
+      if (!proposal.ok && proposal.failure.code !== errorCode.unsupported) return proposal;
+      const { title, body } = proposal.ok ? proposal.value : { title: message, body: "" };
+      return source.publish(session, {
+        title: title.split("\n")[0]!,
+        body,
+        draft: false,
+        ...(clean ? {} : { commit: { message, all: repo.counts.staged === 0 } }),
+      });
+    };
+    const result = await sendPublish(work());
+    if (result.ok) committed(message);
+  }
+
+  function requestRead() {
+    if (disposed) return;
+    if (reading) readAgain = true;
+    else startRead();
+  }
+
+  function refresh() {
+    if (messageViews) textWanted = true;
+    requestRead();
+  }
+
+  async function write<T extends WriteResult>(
+    action: WriteAction,
+    allowed: boolean,
+    send: () => Promise<Outcome<T>>,
+    succeeded: (value: T) => string | null,
+  ): Promise<Outcome<T> | null> {
+    if (disposed || !allowed) return null;
+    if (action === "commit") refusedFor = null;
+    set({
+      running: action,
+      notice: null,
+      ...(action === "commit" ? { commitFailure: null } : {}),
+    });
+    const done = send();
+    memory.pending = { action, done };
+    save();
+    const outcome = await done;
+    memory.pending = null;
+    save();
+    const answeredAt = ++statusClock;
+    if (disposed) return outcome;
+    if (!outcome.ok) {
+      const failure = noticeLine(outcome.failure.message, true);
+      set(
+        action === "commit"
+          ? { running: null, commitFailure: failure }
+          : { running: null, notice: failure },
+      );
+      requestRead();
+      return outcome;
+    }
+    const text = succeeded(outcome.value);
+    const extra: Partial<GitSnapshot> = {
+      running: null,
+      ...(text === null ? {} : { notice: noticeLine(text, false) }),
+    };
+    const { status } = outcome.value;
+    if (status === null) {
+      set(extra);
+      requestRead();
+    } else {
+      appliedStatusTime = answeredAt;
+      applyStatus(status, extra);
+    }
+    return outcome;
+  }
+
+  const writable = () => repository() !== null && writeAvailability(moment()).enabled;
+
+  function attach({ showsMessage } = { showsMessage: true }) {
+    if (disposed) return () => {};
+    attached++;
+    if (showsMessage) {
+      messageViews++;
+      textWanted = true;
+    }
+    showPublishResult(true);
+    if (attached === 1) {
+      agentWasRunning = null;
+      connectionSeen = source.connection();
+      const onFocus = () => {
+        requestRead();
+        reads.request("automatic");
+      };
+      const onConnection = () => {
+        const now = source.connection();
+        const before = connectionSeen;
+        connectionSeen = now;
+        if (source.machine() !== machine) return;
+        if (now === null) reads.invalidate();
+        if (now !== null && now !== before) {
+          requestRead();
+          reads.request("show");
+        }
+      };
+      window.addEventListener("focus", onFocus);
+      const stopConnection = source.subscribeConnection(onConnection);
+      removeListeners = () => {
+        window.removeEventListener("focus", onFocus);
+        stopConnection();
+      };
+    }
+    if (!reading) startRead();
+    reads.request("show");
+    let detached = false;
+    return () => {
+      if (detached) return;
+      detached = true;
+      if (showsMessage) messageViews--;
+      if (--attached === 0) {
+        removeListeners?.();
+        removeListeners = null;
+      }
+    };
+  }
+
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    getSnapshot: () => snapshot,
+    attach,
+    readPullRequest: (reason) => reads.request(reason),
+    canPublish,
+    canRefreshPullRequest: () => !!snapshot.reading?.pullRequest && source.connection() !== null,
+    openPublish() {
+      if (memory.formState !== "closed" || !canPublish() || !snapshot.reading) return;
+      memory.draft ??= { ...initialDraft(snapshot.reading), edits: {} };
+      memory.formState = "open";
+      save();
+      set({ form: memory.draft });
+      void generate();
+    },
+    generate,
+    editPublish(fields) {
+      if (!snapshot.form || snapshot.running === "publish") return;
+      memory.draft = editDraft(snapshot.form, fields);
+      set({ form: memory.draft });
+    },
+    acknowledgePublish() {
+      if (!memory.result || disposed || !attached) return;
+      memory.result = null;
+      save();
+    },
+    cancelPublish() {
+      if (snapshot.running === "publish") return;
+      memory.formState = "closed";
+      set({ form: null, publishFailure: null, suggestion: null });
+    },
+    publish,
+    isAttached: () => attached > 0,
+    observeSession: (agentRunning) => {
+      const ended = agentWasRunning === true && !agentRunning;
+      agentWasRunning = agentRunning;
+      if (ended && attached > 0) refresh();
+    },
+    refresh,
+    retry: () => {
+      if (snapshot.status.kind === "failed") set({ status: loadingStatus });
+      requestRead();
+    },
+    afterFirstRead: () => {
+      if (disposed || snapshot.status.kind !== "loading") return Promise.resolve();
+      return new Promise<void>((resolve) => {
+        const done = () => {
+          waiting.delete(done);
+          resolve();
+        };
+        waiting.add(done);
+      });
+    },
+    setMessage: editMessage,
+    writeMessage: () => writeText(true),
+    undoWritten: () => {
+      if (snapshot.replaced !== null) editMessage(snapshot.replaced);
+    },
+    choose: (row) => {
+      if (row === null) {
+        diffStamps++;
+        set({ chosen: null, diff: { kind: "none" } });
+        return;
+      }
+      set({ chosen: row });
+      readDiff(row, false);
+    },
+    retryDiff: () => {
+      if (snapshot.chosen) readDiff(snapshot.chosen, false);
+    },
+    stage: async (row) => {
+      await write(
+        "stage",
+        writable(),
+        () => source.stage(session, { paths: pathsOf(row) }),
+        () => null,
+      );
+    },
+    unstage: async (row) => {
+      await write(
+        "unstage",
+        writable(),
+        () => source.unstage(session, { paths: pathsOf(row) }),
+        () => null,
+      );
+    },
+    stageAll: async () => {
+      await write(
+        "stage",
+        writable(),
+        () => source.stage(session, { all: true }),
+        () => null,
+      );
+    },
+    includeLeftOut: async () => {
+      const repo = repository();
+      const paths = repo ? leftOutPaths(repo) : [];
+      await write(
+        "stage",
+        writable() && paths.length > 0,
+        async () => {
+          const all = repo?.counts.staged === 0 && !nothingToCommit(repo);
+          const others = all ? await source.stage(session, { all: true }) : null;
+          return others && !others.ok ? others : source.stage(session, { paths });
+        },
+        () => null,
+      );
+    },
+    unstageAll: async () => {
+      await write(
+        "unstage",
+        writable(),
+        () => source.unstage(session, { all: true }),
+        () => null,
+      );
+    },
+    commit: async () => {
+      await commit((value) => committedText(value.commit));
+    },
+    commitAndPush: async () => {
+      if (!(await commit(() => null))) return;
+      const current = repository();
+      const enabled = current !== null && pushAvailability(current, moment()).enabled;
+      await write(
+        "push",
+        enabled,
+        () => source.push(session),
+        () => null,
+      );
+    },
+    publishNow,
+    startBranch: async () => {
+      const hint = snapshot.message.trim() || "changes";
+      const outcome = await write(
+        "branch",
+        writable(),
+        () => source.startBranch(session, hint),
+        () => null,
+      );
+      if (outcome?.ok) reads.request("directory");
+    },
+    fetch: async () => {
+      await write(
+        "fetch",
+        repository() !== null && fetchAvailability(moment()).enabled,
+        () => source.fetch(session),
+        () => fetchedText,
+      );
+    },
+    pull: async () => {
+      const current = repository();
+      await write(
+        "pull",
+        current !== null && pullAvailability(current, moment()).enabled,
+        () => source.pull(session),
+        pulledText,
+      );
+    },
+    push: async () => {
+      const current = repository();
+      await write(
+        "push",
+        current !== null && pushAvailability(current, moment()).enabled,
+        () => source.push(session),
+        pushedText,
+      );
+    },
+    dispose: () => {
+      disposed = true;
+      stopSuggestion();
+      if (snapshot.suggestion) snapshot = { ...snapshot, suggestion: null };
+      reads.invalidate();
+      removeListeners?.();
+      removeListeners = null;
+      attached = 0;
+      listeners.clear();
+      for (const resolve of waiting) resolve();
+    },
+  };
+}

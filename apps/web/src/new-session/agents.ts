@@ -1,0 +1,154 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { offeredAgents } from "../agents/preferences";
+import { newSessionKey } from "./memory";
+import {
+  noCapabilities,
+  useConnection,
+  useSourceState,
+  type Agent,
+  type AgentCapabilities,
+  type SessionSource,
+} from "../sessions";
+
+export type AgentList =
+  | { status: "loading" }
+  | { status: "failed"; message: string }
+  | { status: "listed"; agents: readonly Agent[] };
+
+interface AgentStore {
+  machine: string | null;
+  list: AgentList;
+  known: { agents: readonly Agent[]; connection: number | null } | null;
+  latest: number;
+  answer?: Promise<void>;
+  listeners: Set<() => void>;
+}
+
+const stores = new WeakMap<SessionSource, AgentStore>();
+
+function storeOf(source: SessionSource): AgentStore {
+  let store = stores.get(source);
+  const status = source.getConnection();
+  const machine = status.source === "server" ? status.state.machine : "";
+  if (store?.machine !== machine) {
+    store = { machine, list: { status: "loading" }, known: null, latest: 0, listeners: new Set() };
+    stores.set(source, store);
+  }
+  return store;
+}
+
+function publish(store: AgentStore, next: Partial<Pick<AgentStore, "list" | "known">>) {
+  Object.assign(store, next);
+  for (const listener of store.listeners) listener();
+}
+
+function connectionOf(source: SessionSource) {
+  const status = source.getConnection();
+  return status.source === "server" && status.state.state === "connected"
+    ? status.state.connection
+    : null;
+}
+
+/** With `keepShown`, a listed list stays shown until the new one comes. */
+export function listAgents(source: SessionSource, fresh = false, keepShown = false) {
+  void relistAgents(source, fresh, keepShown);
+}
+
+/**
+ * Lists the agents again after something changed them, and resolves when the newest answer is
+ * there. A listed list stays shown until a new one comes, also when that fails.
+ */
+export function refreshAgents(source: SessionSource): Promise<void> {
+  return relistAgents(source, true, true, true);
+}
+
+function relistAgents(
+  source: SessionSource,
+  fresh: boolean,
+  keepShown: boolean,
+  keepOnFailure = false,
+): Promise<void> {
+  const store = storeOf(source);
+  const listing = ++store.latest;
+  const connection = connectionOf(source);
+  if (!keepShown || store.list.status !== "listed") publish(store, { list: { status: "loading" } });
+  const answer = source.listAgents(fresh).then((outcome) => {
+    if (listing !== store.latest) return store.answer;
+    if (outcome.ok) {
+      publish(store, {
+        list: { status: "listed", agents: outcome.value },
+        known: { agents: outcome.value, connection },
+      });
+    } else if (!keepOnFailure || store.list.status !== "listed") {
+      publish(store, { list: { status: "failed", message: outcome.failure.message } });
+    }
+  });
+  store.answer = answer;
+  return answer;
+}
+
+export function useAgentList(source: SessionSource): { list: AgentList; reload: () => void } {
+  const store = storeOf(source);
+  const subscribe = useCallback(
+    (listener: () => void) => {
+      store.listeners.add(listener);
+      return () => {
+        store.listeners.delete(listener);
+      };
+    },
+    [store],
+  );
+  const list = useSyncExternalStore(
+    subscribe,
+    () => store.list,
+    () => store.list,
+  );
+  const reload = useCallback(() => listAgents(source), [source]);
+  return { list, reload };
+}
+
+/** The agent list without the agents turned off on the source's connection, though `keep` stays. */
+export function useOfferedAgents(source: SessionSource, keep?: string) {
+  const { list, reload } = useAgentList(source);
+  const preferences = useSourceState()?.settings?.agentPreferences;
+  const offered = useMemo(() => offeredAgents(list, preferences, keep), [list, preferences, keep]);
+  return { list: offered, reload };
+}
+
+export function useListAgentsWhenShown(source: SessionSource, shown: string) {
+  const connection = useConnection();
+  const connected =
+    connection.source === "server" &&
+    connection.state.state === "connected" &&
+    (!source.forMachine || connection.live)
+      ? connection.state.connection
+      : null;
+  const machine = connection.source === "server" ? connection.state.machine : "";
+  useEffect(() => {
+    listAgents(source, !!source.forMachine && shown === newSessionKey);
+  }, [source, shown, connected, machine]);
+}
+
+/** An agent of the last listing that succeeded, or null when none has or the agent is not in it. */
+export function knownAgent(source: SessionSource, id: string): Agent | null {
+  return storeOf(source).known?.agents.find((agent) => agent.id === id) ?? null;
+}
+
+/** What the agent offers. Nothing, until a listing has said so. */
+export function capabilitiesOf(source: SessionSource, id: string): AgentCapabilities {
+  const capabilities = knownAgent(source, id)?.capabilities ?? noCapabilities;
+  if (capabilities.stopSubagent && storeOf(source).known?.connection !== connectionOf(source))
+    return { ...capabilities, stopSubagent: false };
+  return capabilities;
+}
+
+export function useKnownAgent(source: SessionSource, id: string): Agent | null {
+  useAgentList(source);
+  return knownAgent(source, id);
+}
+
+export function useCapabilities(source: SessionSource, id: string): AgentCapabilities {
+  useAgentList(source);
+  return capabilitiesOf(source, id);
+}

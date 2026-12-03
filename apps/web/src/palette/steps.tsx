@@ -1,0 +1,231 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { Clock, Monitor, Moon, Settings, Sun } from "lucide-react";
+import type { ReactNode } from "react";
+import type { Command } from "../commands/registry";
+import { composerOf, focusComposer } from "../composer/focus";
+import { directorySummary } from "../connection";
+import { showView } from "../history/history";
+import { ConnectionIcon } from "../machines/ConnectionIcon";
+import type { MachinesStore } from "../machines/store";
+import { newMachine, newSessionKey, selectTarget } from "../new-session/memory";
+import { showProject } from "../projects";
+import { ProjectIcon } from "../projects/ProjectIcon";
+import {
+  joinProjects,
+  type JoinedProject,
+  type Project,
+  ready,
+  type SourceState,
+} from "../sessions";
+import { actOnOpenSession } from "../sessions/open-actions";
+import { snoozeChoices } from "../sessions/RowMenu";
+import { closePalette } from "../shell/overlays";
+import { openSetting, type SettingsItem } from "../settings/search";
+import { readSavedSetting, writeSavedSetting } from "../saved-settings/store";
+import type { Mode } from "../theme";
+import type { AutomationName } from "./automations";
+
+export type Step =
+  | "new-session"
+  | "project"
+  | "appearance"
+  | "automation"
+  | "connection"
+  | "snooze";
+
+export const stepTitles: Record<Step, string> = {
+  "new-session": "New session in…",
+  project: "Go to folder…",
+  appearance: "Colour mode…",
+  automation: "Open automation…",
+  connection: "Go to connection…",
+  snooze: "Snooze this session…",
+};
+
+const stepWords: Record<Step, readonly string[]> = {
+  "new-session": ["start", "create", "folder", "project", "chat", "task"],
+  project: ["project", "page", "go", "show"],
+  appearance: ["theme", "color", "dark", "light", "system", "appearance"],
+  automation: ["schedule", "find", "show"],
+  connection: ["machine", "computer", "server", "switch", "filter"],
+  snooze: ["session", "later", "remind", "hide"],
+};
+
+export interface Choice {
+  key: string;
+  title: string;
+  detail?: string;
+  icon: ReactNode;
+  current?: boolean;
+  run: () => void;
+}
+
+export interface ChoiceGroup {
+  value: string;
+  choices: Choice[];
+}
+
+export function stepCommand(step: Step, available: boolean): Command {
+  return {
+    id: "palette." + step,
+    title: stepTitles[step],
+    words: stepWords[step],
+    available: () => available,
+    run: () => undefined,
+  };
+}
+
+export function stepOf(command: Command): Step | undefined {
+  return (Object.keys(stepTitles) as Step[]).find((step) => command.id === "palette." + step);
+}
+
+const iconClass = "size-4 shrink-0 text-muted";
+
+function machineName(state: SourceState | undefined, id: string) {
+  return state?.machines.find((machine) => machine.id === id)?.name ?? id;
+}
+
+export function projectChoice(state: SourceState | undefined, entry: JoinedProject): Choice {
+  const machines = state?.machines ?? [];
+  const chosen = newMachine();
+  const isConnected = ({ machine }: Project) =>
+    machines.some((row) => row.id === machine && row.active && ready(row.connection));
+  const project =
+    entry.projects.find((one) => one.machine === chosen && isConnected(one)) ??
+    entry.projects.find(isConnected) ??
+    entry.projects[0]!;
+  return {
+    key: `project:${entry.id}`,
+    title: entry.name,
+    detail:
+      machines.length > 1
+        ? entry.projects.map(({ machine }) => machineName(state, machine)).join(", ")
+        : "New session",
+    icon: <ProjectIcon project={project.id} name={entry.name} />,
+    run: () => {
+      selectTarget(project.machine, project.id);
+      showView({ kind: "new" });
+      focusComposer(newSessionKey);
+      closePalette({ focus: () => composerOf(newSessionKey) });
+    },
+  };
+}
+
+export function projectGroups(state: SourceState | undefined): ChoiceGroup[] {
+  const choices = joinProjects(state?.projects ?? []).map((entry) => projectChoice(state, entry));
+  const isAlone = (state?.machines.length ?? 0) < 2;
+  return [
+    {
+      value: "Folders",
+      choices: isAlone ? choices.map((choice) => ({ ...choice, detail: undefined })) : choices,
+    },
+  ];
+}
+
+/** The projects, each to open its page. */
+export function projectPageGroups(state: SourceState | undefined): ChoiceGroup[] {
+  return [
+    {
+      value: "Folders",
+      choices: joinProjects(state?.projects ?? []).map((entry) => ({
+        key: `project-page:${entry.id}`,
+        title: entry.name,
+        icon: <ProjectIcon project={entry.projects[0]!.id} name={entry.name} />,
+        run: () => showProject(entry.id),
+      })),
+    },
+  ];
+}
+
+export function settingChoice(item: SettingsItem): Choice {
+  const { page, name } = item;
+  return {
+    key: `setting:${page}:${name}`,
+    title: name,
+    detail: "Setting",
+    icon: <Settings aria-hidden className={iconClass} strokeWidth={1.75} />,
+    run: () => {
+      openSetting(item);
+      closePalette();
+    },
+  };
+}
+
+export function automationChoice(
+  state: SourceState | undefined,
+  { machine, id, name }: AutomationName,
+): Choice {
+  return {
+    key: `automation:${machine}:${id}`,
+    title: name,
+    detail: (state?.machines.length ?? 0) > 1 ? machineName(state, machine) : "Automation",
+    icon: <Clock aria-hidden className={iconClass} strokeWidth={1.75} />,
+    run: () => {
+      showView({ kind: "schedules", machine, id });
+      closePalette();
+    },
+  };
+}
+
+const modes: { mode: Mode; title: string; Icon: typeof Sun }[] = [
+  { mode: "system", title: "System", Icon: Monitor },
+  { mode: "light", title: "Light", Icon: Sun },
+  { mode: "dark", title: "Dark", Icon: Moon },
+];
+
+export function snoozeChoiceList(): Choice[] {
+  const now = Date.now();
+  return snoozeChoices.map((choice) => ({
+    key: "snooze:" + choice.label,
+    title: choice.label,
+    icon: <Clock aria-hidden className={iconClass} strokeWidth={1.75} />,
+    run: () => {
+      closePalette();
+      actOnOpenSession("snooze", choice.until(now));
+    },
+  }));
+}
+
+export function appearanceChoices(): Choice[] {
+  const current = readSavedSetting("theme");
+  return modes.map(({ mode, title, Icon }) => ({
+    key: "appearance:" + mode,
+    title,
+    detail: mode === current ? "In use" : undefined,
+    current: mode === current,
+    icon: <Icon aria-hidden className={iconClass} strokeWidth={1.75} />,
+    run: () => {
+      writeSavedSetting("theme", mode);
+      closePalette();
+    },
+  }));
+}
+
+export function connectionChoices(
+  state: SourceState | undefined,
+  store: MachinesStore | null,
+): Choice[] {
+  if (!state || !store) return [];
+  const choose = (id: string | null) => () => {
+    store.desktop.choose(id);
+    closePalette();
+  };
+  return [
+    {
+      key: "connection:",
+      title: "All connections",
+      detail: state.filter === null ? "Shown" : undefined,
+      current: state.filter === null,
+      icon: <Monitor aria-hidden className={iconClass} strokeWidth={1.75} />,
+      run: choose(null),
+    },
+    ...state.machines.map((machine) => ({
+      key: "connection:" + machine.id,
+      title: machine.name,
+      detail: directorySummary(machine).text,
+      current: state.filter === machine.id,
+      icon: <ConnectionIcon machine={machine.id} className={iconClass} />,
+      run: choose(machine.id),
+    })),
+  ];
+}

@@ -1,0 +1,1408 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import type { Entity, SetupRun, SetupStep } from "@whaleshark/protocol";
+import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { setupUser, useFastClock } from "../test/fast-clock";
+import { SourceProvider, noCapabilities, type Agent, type Model, failed } from "../sessions";
+import { createMockSource, sampleAgents, sampleSettings } from "../sessions/mock";
+import { closeSettings, openSettings } from "../shell/overlays";
+import { createWorkspace, renderApp } from "../test/app";
+import { agentButton, openPicker, pickerName } from "../test/composer-picker";
+import { project } from "../test/sessions";
+import { connectedState, fakeServer, liveSource, onLocal, restart, result } from "../test/server";
+import { fakeMachines, forgeId, localSummary, sshSummary } from "../test/machines";
+import { listAgents } from "../new-session";
+import { AgentsPage } from "./Agents";
+import { openAgentSettings } from "./open";
+import { sampleSetup } from "./mock";
+
+beforeEach(useFastClock);
+
+/** As a server offers it that does not say what a sign-in needs next. */
+const oldSetup = {
+  ...sampleSetup,
+  signIn: { command: "sample login", docs: null, provider: false },
+};
+const target: Agent = {
+  id: "future",
+  name: "Future",
+  state: "signed-out",
+  version: "1.2",
+  message: "Please sign in.",
+  modes: null,
+  capabilities: noCapabilities,
+  setup: oldSetup,
+};
+const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name });
+const sample = (agents: readonly Agent[]) =>
+  createMockSource({ projects: [project("p1")], sessions: [] }, { agents });
+
+const manyAgents = () =>
+  sample([
+    ...sampleAgents,
+    { ...target, name: "Claude Code", id: "claudecode", setup: undefined },
+    {
+      ...target,
+      id: "docs",
+      name: "Manual",
+      state: "missing",
+      setup: { install: { command: null, docs: "https://example.org/how" }, signIn: null },
+    },
+  ]);
+
+test("Settings opened from the palette offers to set up agents, and New session does not", async () => {
+  const source = manyAgents();
+  const start = vi.spyOn(source, "setupStart");
+  const { user } = renderApp({ source });
+  await waitFor(() => expect(pickerName()).toContain("Sample agent"));
+  expect(screen.queryByRole("button", { name: /^(Sign in|Install|Update)/ })).toBeNull();
+
+  await user.keyboard("{Control>}k{/Control}");
+  const palette = await screen.findByRole("dialog", { name: "Command palette" });
+  await user.click(within(palette).getByRole("combobox"));
+  await user.paste("agent settings");
+  await user.keyboard("{Enter}");
+  const page = within(await screen.findByRole("dialog", { name: "Agents" }));
+  const outdated = "Sample agent, out of date";
+  expect(await page.findByRole("button", { name: `Update ${outdated}` })).toBeTruthy();
+  expect(start).not.toHaveBeenCalled();
+});
+
+async function manyAgentsPage() {
+  const { user } = renderApp({ source: manyAgents() });
+  act(() => openSettings("agents"));
+  const page = within(await screen.findByRole("dialog", { name: "Agents" }));
+  await page.findByRole("button", { name: "Update Sample agent, out of date" });
+  return { user, page };
+}
+
+test("Settings show the machine’s agents in order, with their messages, versions and only offered actions", async () => {
+  const { page } = await manyAgentsPage();
+  const rows = await page.findAllByRole("group");
+  const names = (agents: readonly Agent[]) => agents.map((a) => a.name);
+  expect(rows.map((row) => row.getAttribute("aria-label"))).toEqual([
+    ...names(sampleAgents.filter((a) => a.state !== "missing")),
+    "Claude Code",
+    ...names(sampleAgents.filter((a) => a.state === "missing")),
+    "Manual",
+  ]);
+  const absent = within(page.getByRole("region", { name: "Not installed" }));
+  expect(absent.getAllByRole("group")).toHaveLength(2);
+  for (const [index, state] of [
+    "Ready",
+    "Ready",
+    "Needs an update",
+    "Signed out",
+    "Unknown",
+    "Signed out",
+  ].entries()) {
+    expect(within(rows[index]!).getByText(state)).toBeTruthy();
+  }
+  expect(within(rows[5]!).getByText("Please sign in.")).toBeTruthy();
+  expect(within(rows[5]!).getByText("1.2")).toBeTruthy();
+  expect(
+    within(rows[5]!)
+      .queryAllByRole("button")
+      .map((each) => each.textContent),
+  ).toEqual(["Claude Code"]);
+  expect(page.getByRole("link", { name: "How to install Manual" }).getAttribute("href")).toBe(
+    "https://example.org/how",
+  );
+});
+
+test("an agent that is signed in can be signed in again from its actions", async () => {
+  const { user, page } = await manyAgentsPage();
+  await user.click(page.getByRole("button", { name: "Sample agent" }));
+  await user.click(await page.findByRole("button", { name: "Actions for Sample agent" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Sign in again" }));
+  expect(await screen.findByRole("dialog", { name: "Sign in to Sample agent" })).toBeTruthy();
+});
+
+test("New session keeps the draft while a signed-out agent is picked and signed in from Settings", async () => {
+  const source = sample([{ ...target, name: "Chosen", id: "other", state: "ready" }, target]);
+  const start = vi.spyOn(source, "setupStart");
+  const { user } = renderApp({ source });
+  const field = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "Message" });
+  await user.click(field);
+  await user.paste("Keep this");
+  await waitFor(() => expect(pickerName()).toContain("Chosen"));
+  expect(screen.queryByRole("button", { name: "Sign in to Future" })).toBeNull();
+  await openPicker(user);
+  expect(agentButton("Future").disabled).toBe(false);
+  await user.click(agentButton("Future"));
+  expect(pickerName()).toContain("Future");
+  const note = screen.getByRole("note", { name: "Future problem" });
+  expect(note.textContent).toContain("Please sign in.");
+  await user.click(within(note).getByRole("button", { name: "Open in Settings" }));
+  const page = within(await screen.findByRole("dialog", { name: "Agents" }));
+  await user.click(await page.findByRole("button", { name: "Sign in to Future" }));
+  expect(screen.queryByRole("link")).toBeNull();
+  await user.click(button("Start"));
+  expect(start.mock.calls).toEqual([[{ agent: "future", action: "signIn" }]]);
+  const line = await screen.findByLabelText<HTMLInputElement>("Type into Future");
+  expect(line.type).toBe("password");
+  await user.click(screen.getByRole("switch", { name: "Hide what I type" }));
+  expect(line.type).toBe("text");
+  await user.type(line, "abc{Enter}");
+  expect(await screen.findByText("Future: Ready")).toBeTruthy();
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByText("Future: Ready")).toBeNull());
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog", { name: "Agents" })).toBeNull());
+  expect(pickerName()).toContain("Future");
+  await openPicker(user);
+  expect(screen.queryByRole("note", { name: "Future problem" })).toBeNull();
+  expect(field.value).toBe("Keep this");
+});
+
+async function pageWith(agent: Agent = target) {
+  const { fake, source } = await liveSource();
+  const user = setupUser();
+  render(
+    <SourceProvider source={source}>
+      <AgentsPage />
+    </SourceProvider>,
+  );
+  expect(screen.getByText("Loading agents…")).toBeTruthy();
+  await act(async () => fake.replyTo("agents.list", result({ agents: [agent] })));
+  const run: SetupRun = {
+    id: crypto.randomUUID(),
+    agent: agent.id,
+    action: agent.state === "signed-out" ? "signIn" : "install",
+    started: 5,
+    state: "running",
+    ended: null,
+    check: null,
+    exitCode: null,
+  };
+  function output(text: string, link?: string, connection = 1) {
+    act(() =>
+      fake.emit({
+        kind: "event",
+        connection,
+        name: "agents.setupOutput",
+        data: { run: run.id, text, link },
+      }),
+    );
+  }
+  return { user, fake, source, run, output };
+}
+
+test("provider preview, early private output, explicit link activation, one pending line and confirmed Stop", async () => {
+  const logged = (["debug", "log", "info", "warn", "error"] as const).map((method) =>
+    vi.spyOn(console, method),
+  );
+  const { user, fake, run, output } = await pageWith({
+    ...target,
+    setup: { install: null, signIn: { provider: true, command: "run  <provider> ", docs: null } },
+  });
+  expect(button(/^Sign in /).disabled).toBe(true);
+  await act(async () => fake.replyTo("agents.setupRuns", result({ runs: [] })));
+  await user.click(button(/^Sign in /));
+  expect(button("Start").disabled).toBe(true);
+  const provider = screen.getByLabelText(/Provider/);
+  await user.type(provider, "X-1");
+  expect(document.querySelector("pre")?.textContent).toBe("run  X-1 ");
+  await user.click(button("Start"));
+  expect(fake.requests[0]?.params).toStrictEqual({
+    agent: "future",
+    action: "signIn",
+    provider: "X-1",
+  });
+  output("https://example.org/plain");
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  const viewport = await screen.findByRole("region", { name: "Setup output" });
+  expect(viewport.textContent).toBe("https://example.org/plain");
+  expect(screen.queryByRole("link")).toBeNull();
+  Object.defineProperties(viewport, { scrollHeight: { value: 200 }, clientHeight: { value: 50 } });
+  output("hello", "https://example.org/first");
+  expect(viewport.scrollTop).toBe(200);
+  viewport.scrollTop = 15;
+  fireEvent.scroll(viewport);
+  const address = "https://example.org/?code=";
+  const link = address + "a".repeat(2048 - address.length);
+  output("", link);
+  output("other");
+  expect(viewport.scrollTop).toBe(15);
+  const action = screen.getByRole("link", { name: "Open the sign-in page" });
+  expect(action.textContent).toContain(link);
+  expect(screen.queryByText("https://example.org/first")).toBeNull();
+  const open = vi.fn();
+  action.addEventListener("click", (event) => {
+    event.preventDefault();
+    open(action.getAttribute("href"));
+  });
+  for (const invalid of ["http://example.org", "https://", link + "a"]) output("", invalid);
+  expect(open).not.toHaveBeenCalled();
+  await user.click(action);
+  expect(open).toHaveBeenCalledWith(link);
+  const field = screen.getByLabelText<HTMLInputElement>("Type into Future");
+  await user.click(field);
+  for (const invalid of ["\x1b[A", "one\ntwo", "😀".repeat(4097)]) {
+    await user.paste(invalid);
+    expect(field.value).toBe("");
+  }
+  fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+  await user.keyboard("{ArrowLeft}{ArrowRight}");
+  expect(fake.requests).toEqual([]);
+  for (const [press, key] of [
+    ["{ArrowUp}", "up"],
+    ["{ArrowDown}", "down"],
+    ["{Enter}", "enter"],
+  ] as const) {
+    await user.keyboard(press);
+    expect(fake.requests.map((r) => r.params)).toEqual([{ run: run.id, key }]);
+    await act(async () => fake.replyTo("agents.setupInput", result({})));
+  }
+  await user.type(field, "test-line{ArrowUp}{ArrowDown}{Enter}");
+  expect(field.value).toBe("");
+  await user.type(field, "next{Enter}");
+  expect(button("Send").disabled).toBe(true);
+  expect(fake.requests.map((r) => r.params)).toEqual([{ run: run.id, text: "test-line" }]);
+  await act(async () => fake.replyTo("agents.setupInput", result({})));
+  await user.click(button("Send"));
+  expect(fake.requests[0]?.params).toEqual({ run: run.id, text: "next" });
+  await user.keyboard("{Escape}");
+  expect(await screen.findByRole("dialog", { name: "Stop signing in?" })).toBeTruthy();
+  await user.keyboard("{Escape}");
+  expect(fake.waiting()).toEqual(["agents.setupInput"]);
+  await user.click(screen.getByText("Close"));
+  const question = await screen.findByRole("dialog", { name: "Stop signing in?" });
+  await user.click(within(question).getByRole("button", { name: "Stop" }));
+  expect(fake.requests.at(-1)?.params).toEqual({ run: run.id });
+  await act(async () => fake.replyTo("agents.setupStop", result({})));
+  expect(button("Stopping…").disabled).toBe(true);
+  act(() =>
+    fake.emit({
+      kind: "event",
+      connection: 1,
+      name: "agents.setupChanged",
+      data: { run: { ...run, state: "stopped", ended: 8, check: "ready" } },
+    }),
+  );
+  expect(screen.getByText("Command: Stopped")).toBeTruthy();
+  expect(screen.getByText(/Ready does not confirm/)).toBeTruthy();
+  expect(viewport.textContent).toContain("hello");
+  await user.keyboard("{Escape}");
+  expect(document.body.textContent).not.toContain("example.org/plain");
+  const logs = logged.flatMap((spy) => spy.mock.calls.flat()).join(" ");
+  for (const spy of logged) spy.mockRestore();
+  for (const value of ["X-1", "test-line", link, "example.org/plain"]) {
+    expect(logs).not.toContain(value);
+    expect(JSON.stringify(localStorage)).not.toContain(value);
+    expect(JSON.stringify(sessionStorage)).not.toContain(value);
+  }
+});
+
+test("an older server still shows states and a failed read can be retried", async () => {
+  const { fake, user } = await pageWith();
+  await act(async () =>
+    fake.replyTo("agents.setupRuns", {
+      outcome: "error",
+      code: "internal",
+      message: "Cannot list runs",
+    }),
+  );
+  expect(screen.getByText("Cannot list runs")).toBeTruthy();
+  await user.click(button("Try again"));
+  await act(async () =>
+    fake.replyTo("agents.setupRuns", { outcome: "error", code: "unknown_method", message: "Old" }),
+  );
+  expect(screen.queryByRole("button", { name: /^Sign in / })).toBeNull();
+  expect(screen.getByText("Signed out")).toBeTruthy();
+  act(() => fake.setState({ ...onLocal, state: "not-running", connectedBefore: true }));
+  expect(screen.getByText("Connect to forge to see its agents.")).toBeTruthy();
+  act(() => fake.setState(connectedState(2)));
+  expect(fake.waiting()).toContain("agents.setupRuns");
+});
+
+test("a variable half typed on an agent's page outlives a lost connection and can still be saved", async () => {
+  const ready: Agent = { ...target, state: "ready" };
+  const { fake, user } = await pageWith(ready);
+  const settings = {
+    kind: "settings",
+    id: "machine",
+    seq: 2,
+    data: {
+      defaultPermissionMode: "default",
+      defaultProjectTrust: "ask",
+      branchPrefix: "",
+      agentPreferences: { future: { env: [{ name: "REGION", value: "north" }] } },
+    },
+  } as Entity;
+  act(() => fake.changed(1, "e1", 1, 2, [settings]));
+  await user.click(button("Future"));
+  await user.click(screen.getByText("Advanced"));
+  await user.click(button("Edit REGION"));
+  const value = screen.getByRole<HTMLInputElement>("textbox", { name: "Value" });
+  await user.clear(value);
+  await user.type(value, "south");
+
+  act(() => fake.setState({ ...onLocal, state: "not-running", connectedBefore: true }));
+  expect(screen.getByRole("textbox", { name: "Value" })).toBe(value);
+  expect(button("Save").disabled).toBe(true);
+  await act(() => restart(fake, [structuredClone(settings)]));
+  while (fake.waiting().includes("agents.list"))
+    await act(async () => fake.replyTo("agents.list", result({ agents: [ready] }, 2)));
+  expect(screen.getByRole("textbox", { name: "Value" })).toBe(value);
+  expect(value.value).toBe("south");
+  await user.click(button("Save"));
+  expect(screen.queryByText("REGION is already set.")).toBeNull();
+  const update = fake.requests.find(({ method }) => method === "settings.update");
+  expect(update?.params).toMatchObject({
+    agentPreferences: { future: { env: [{ name: "REGION", value: "south" }] } },
+  });
+  await user.click(button("Agents on forge"));
+});
+
+const missing: Agent = { ...target, state: "missing" };
+const asking: Agent = {
+  ...missing,
+  setup: { ...sampleSetup, install: { ...sampleSetup.install, unattended: undefined } },
+};
+
+async function begin(agent: Agent) {
+  const context = await pageWith(agent);
+  const { fake, user, run } = context;
+  await act(async () => fake.replyTo("agents.setupRuns", result({ runs: [] })));
+  await user.click(
+    button(
+      run.action === "signIn" ? /^Sign in / : agent.state === "outdated" ? /^Update / : /^Install /,
+    ),
+  );
+  if (run.action === "signIn") await user.click(button("Start"));
+  expect(fake.requests[0]?.params).toStrictEqual({ agent: agent.id, action: run.action });
+  return context;
+}
+
+test("a failed command shows its exit code and the check that follows, without offering Sign in", async () => {
+  const { fake, run } = await begin(asking);
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  act(() =>
+    fake.emit({
+      kind: "event",
+      connection: 1,
+      name: "agents.setupChanged",
+      data: { run: { ...run, state: "failed", check: "outdated", ended: 9, exitCode: 1 } },
+    }),
+  );
+  await act(async () =>
+    fake.replyTo(
+      "agents.list",
+      result({
+        agents: [{ ...target, state: "outdated", setup: { ...sampleSetup, signIn: null } }],
+      }),
+    ),
+  );
+  expect(screen.getByText("Command: Failed (exit code 1)")).toBeTruthy();
+  expect(screen.getByText("Future: Needs an update")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Sign in / })).toBeNull();
+});
+
+test("another connection can watch an install and sees only status for a sign-in", async () => {
+  const { user, fake, run, output } = await pageWith(asking);
+  await act(async () =>
+    fake.replyTo("agents.setupRuns", result({ runs: [{ ...run, text: "kept" }] })),
+  );
+  await user.click(button("Installing…"));
+  output(" live");
+  expect(screen.getByText("kept live")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(screen.queryByLabelText("Type into Future")).toBeNull();
+  await user.keyboard("{Escape}");
+  act(() =>
+    fake.emit({
+      kind: "event",
+      connection: 1,
+      name: "agents.setupChanged",
+      data: { run: { ...run, state: "succeeded", check: "signed-out", ended: 7 } },
+    }),
+  );
+  await act(async () => fake.replyTo("agents.list", result({ agents: [target] })));
+  const login = { ...run, id: crypto.randomUUID(), action: "signIn" as const };
+  act(() =>
+    fake.emit({ kind: "event", connection: 1, name: "agents.setupChanged", data: { run: login } }),
+  );
+  await user.click(button("Signing in…"));
+  expect(screen.getByText("Signing in on another window or device.")).toBeTruthy();
+  expect(screen.queryByRole("region")).toBeNull();
+  expect(screen.queryByRole("link")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(screen.queryByLabelText("Type into Future")).toBeNull();
+  await user.keyboard("{Escape}");
+  expect(fake.waiting()).toEqual([]);
+});
+
+function changed(fake: Awaited<ReturnType<typeof pageWith>>["fake"], run: SetupRun) {
+  act(() =>
+    fake.emit({ kind: "event", connection: 1, name: "agents.setupChanged", data: { run } }),
+  );
+}
+const cancel = () => button("Cancel the install of Future");
+const details = () => screen.getByText("Details").closest("details")!;
+
+test("one press installs in the row, with the output only in the closed details, until the agent is there", async () => {
+  const { fake, run, output } = await begin(missing);
+  expect(screen.getByRole("status").textContent).toBe("Installing…");
+  expect(cancel().disabled).toBe(true);
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  output("working");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(details().open).toBe(false);
+  expect(details().textContent).toContain("sample install");
+  expect(details().textContent).toContain("working");
+  expect(document.activeElement).toBe(cancel());
+  changed(fake, { ...run, state: "succeeded", check: "signed-out", ended: 9, exitCode: 0 });
+  expect(screen.getByRole("status").textContent).toBe("Installing…");
+  expect(cancel().disabled).toBe(true);
+  await act(async () => fake.replyTo("agents.list", result({ agents: [target] })));
+  expect(button("Sign in to Future")).toBeTruthy();
+  expect(screen.queryByText("Details")).toBeNull();
+});
+
+test("an installed agent whose sign-in is unknown offers Sign in in its row until it is ready", async () => {
+  const installed = { ...target, state: "ready", message: null, signInUnknown: true } as const;
+  const { fake, source } = await pageWith(installed);
+  expect(screen.getByText("Installed")).toBeTruthy();
+  expect(button("Sign in to Future")).toBeTruthy();
+  act(() => listAgents(source, true));
+  const { signInUnknown: _, ...ready } = installed;
+  await act(async () => fake.replyTo("agents.list", result({ agents: [ready] })));
+  expect(screen.getByText("Ready")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Sign in to Future" })).toBeNull();
+});
+
+test("Cancel stops an install, also one that another connection started", async () => {
+  const { user, fake, run } = await pageWith(missing);
+  await act(async () => fake.replyTo("agents.setupRuns", result({ runs: [run] })));
+  await user.click(cancel());
+  expect(fake.requests[0]?.params).toEqual({ run: run.id });
+  expect(screen.getByRole("status").textContent).toBe("Stopping…");
+  await act(async () => fake.replyTo("agents.setupStop", result({})));
+  changed(fake, { ...run, state: "stopped", check: "missing", ended: 9 });
+  await act(async () => fake.replyTo("agents.list", result({ agents: [missing] })));
+  expect(button("Install Future")).toBeTruthy();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("a failed install says why in the row, keeps its log closed, and tries again with one press", async () => {
+  const { user, fake, run, output } = await begin(missing);
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  output("unzip: not found");
+  const reason = "Future needs unzip. Install it, then try again.";
+  changed(fake, { ...run, state: "failed", check: "missing", ended: 9, exitCode: 1, reason });
+  await act(async () => fake.replyTo("agents.list", result({ agents: [missing] })));
+  expect(screen.getByRole("alert").textContent).toBe(reason);
+  expect(details().open).toBe(false);
+  const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+  await user.click(screen.getByText("Details"));
+  await user.click(button("Copy"));
+  expect(write).toHaveBeenCalledWith("sample install\n\nunzip: not found");
+  expect(screen.getByRole("link", { name: "Instructions for Future" }).getAttribute("href")).toBe(
+    "https://example.org/install",
+  );
+  await user.click(button("Try again: Install Future"));
+  expect(fake.requests[0]?.params).toStrictEqual({ agent: "future", action: "install" });
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("an app opened after a failure shows it too", async () => {
+  const { fake, run } = await pageWith(missing);
+  const failed = { ...run, state: "failed", check: "missing", ended: 9 } as const;
+  await act(async () =>
+    fake.replyTo(
+      "agents.setupRuns",
+      result({
+        runs: [
+          { ...failed, id: crypto.randomUUID(), reason: "Before.", log: "old" },
+          { ...failed, reason: "No connection to example.org.", log: "could not resolve" },
+        ],
+      }),
+    ),
+  );
+  expect(screen.getByRole("alert").textContent).toBe("No connection to example.org.");
+  expect(details().textContent).toContain("could not resolve");
+});
+
+test("a second install waits in its row and names the agent it waits for", async () => {
+  const { fake, user, run, source } = await pageWith(missing);
+  const other: Agent = { ...missing, id: "other", name: "Other" };
+  await act(async () =>
+    fake.replyTo("agents.setupRuns", result({ runs: [{ ...run, agent: "other" }] })),
+  );
+  await user.click(button("Install Future"));
+  const waiting = { ...run, id: crypto.randomUUID(), waiting: true as const };
+  await act(async () => fake.replyTo("agents.setupStart", result({ run: waiting })));
+  expect(screen.getByRole("status").textContent).toBe("Waiting…");
+  act(() => listAgents(source, true, true));
+  await act(async () => fake.replyTo("agents.list", result({ agents: [missing, other] })));
+  expect(screen.getByText("Waiting for Other")).toBeTruthy();
+  const { waiting: _waiting, ...started } = waiting;
+  changed(fake, { ...run, agent: "other", state: "succeeded", check: "ready", ended: 7 });
+  changed(fake, started);
+  const row = within(screen.getByRole("button", { name: "Future" }).closest("li")!);
+  expect(row.getByRole("status").textContent).toBe("Installing…");
+});
+
+test("a refused install says why in the row, without details, and can be tried again", async () => {
+  const { user, fake, run } = await begin(missing);
+  const message = "A session of Future is working. Wait for it to finish.";
+  await act(async () =>
+    fake.replyTo("agents.setupStart", { outcome: "error", code: "session_busy", message }),
+  );
+  expect(screen.getByRole("alert").textContent).toBe(message);
+  expect(screen.queryByText("Details")).toBeNull();
+  await user.click(button("Try again: Install Future"));
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+test("an older server's installer may ask, so its install starts at once but keeps the field", async () => {
+  const { fake, run } = await begin(asking);
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  expect(screen.getByLabelText("Type into Future")).toBeTruthy();
+});
+
+test("an install elsewhere disables another install on an older server, and a busy refusal disables Start", async () => {
+  const { fake, user, run } = await pageWith({
+    ...asking,
+    state: "unknown",
+    setup: { ...oldSetup, install: asking.setup!.install },
+  });
+  const other = { ...run, agent: "other" };
+  await act(async () => fake.replyTo("agents.setupRuns", result({ runs: [other] })));
+  expect(button(/^Install /).disabled).toBe(true);
+  expect(screen.getByTitle(/Wait for the other installation/)).toBeTruthy();
+  expect(button(/^Sign in /).disabled).toBe(false);
+  await user.click(button(/^Sign in /));
+  await user.click(button("Start"));
+  await act(async () =>
+    fake.replyTo("agents.setupStart", {
+      outcome: "error",
+      code: "setup_busy",
+      message: "Try later",
+    }),
+  );
+  expect(screen.getByText("Try later")).toBeTruthy();
+  expect(button("Start").disabled).toBe(true);
+});
+
+test("sign-in output is plain text whose link never opens itself, and closing during Stop keeps control and shows the server's refusal", async () => {
+  const open = vi.spyOn(window, "open").mockReturnValue(null);
+  const activate = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => {});
+  const { user, run, fake, output } = await begin(target);
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  const markup = "<strong>plain</strong><a href='https://example.org'>text</a>";
+  output(markup);
+  const area = screen.getByRole("region", { name: "Setup output" });
+  expect(area.textContent).toBe(markup);
+  expect(area.querySelector("a,strong")).toBeNull();
+  output("private", "https://example.org/private");
+  expect(screen.getByRole("link", { name: "Open the sign-in page" })).toBeTruthy();
+  expect(open).not.toHaveBeenCalled();
+  expect(activate).not.toHaveBeenCalled();
+  open.mockRestore();
+  activate.mockRestore();
+
+  await user.click(button("Stop"));
+  await user.keyboard("{Escape}");
+  await act(async () =>
+    fake.replyTo("agents.setupStop", {
+      outcome: "error",
+      code: "invalid_params",
+      message: "Rejected",
+    }),
+  );
+  expect(screen.getByRole("alert").textContent).toContain("Rejected");
+  expect(button("Stop").disabled).toBe(false);
+  expect(screen.getByLabelText("Type into Future")).toBeTruthy();
+});
+
+const piAgent = {
+  ...target,
+  id: "pi",
+  name: "Pi",
+  setup: {
+    install: null,
+    signIn: {
+      providerMethods: { canAdd: true, apiKeyCommand: "pi auth login <provider> --api-key" },
+      provider: true,
+      command: "pi auth login <provider> --no-browser",
+      docs: null,
+    },
+  },
+};
+const futurePi = { ...piAgent, name: "Future", id: "future" };
+const studio = { id: "studio", account: false, apiKey: true, removable: true };
+async function piDialog(agent: Agent = piAgent) {
+  const page = await pageWith(agent);
+  await act(async () => page.fake.replyTo("agents.setupRuns", result({ runs: [] })));
+  await page.user.click(button(/^Sign in /));
+  await act(async () =>
+    page.fake.replyTo(
+      "agents.setupProviders",
+      result({ providers: [studio, { ...studio, id: "first", account: true, removable: false }] }),
+    ),
+  );
+  return page;
+}
+test("a key-only provider locks the input, prompts in the adapter's name, and keeps key failure guidance out of the output", async () => {
+  const { user, fake, run } = await piDialog(futurePi);
+  await user.click(screen.getByRole("combobox", { name: "Provider" }));
+  await user.click(await screen.findByRole("option", { name: "studio" }));
+  expect(screen.queryByLabelText("Account")).toBeNull();
+  expect(screen.getByLabelText<HTMLInputElement>("API key").checked).toBe(true);
+  expect(document.querySelector("pre")).toBeNull();
+  await user.click(button("Start"));
+  expect(fake.requests[0]?.params).toEqual({
+    agent: "future",
+    action: "signIn",
+    provider: "studio",
+    apiKey: true,
+  });
+  await act(async () => fake.replyTo("agents.setupStart", result({ run })));
+  expect(screen.getByLabelText<HTMLInputElement>("Type into Future").type).toBe("password");
+  expect(screen.queryByText("Hide what I type")).toBeNull();
+  expect(screen.getByText(/Enter your API key when Future prompts you/)).toBeTruthy();
+  act(() =>
+    fake.emit({
+      kind: "event",
+      name: "agents.setupChanged",
+      connection: 1,
+      data: {
+        run: {
+          ...run,
+          state: "failed",
+          check: "signed-out",
+          ended: 12,
+          exitCode: 1,
+          apiKeyFailed: true,
+        },
+      },
+    }),
+  );
+  expect(screen.getByText(/API key sign-in failed. Check the provider and key/)).toBeTruthy();
+  expect(screen.getByRole("region", { name: "Setup output" }).textContent).not.toContain(
+    "API key sign-in failed",
+  );
+});
+describe("a sign-in whose steps the server says", () => {
+  const signIn = { command: "future login", docs: null, provider: false, steps: true as const };
+  const guided: Agent = { ...target, setup: { install: null, signIn } };
+  const requests = (fake: Awaited<ReturnType<typeof pageWith>>["fake"]) =>
+    fake.requests.map(({ params }) => params);
+
+  async function open(agent = guided) {
+    const page = await pageWith(agent);
+    await act(async () => page.fake.replyTo("agents.setupRuns", result({ runs: [] })));
+    await page.user.click(button("Sign in to Future"));
+    const step = (step: number, rest: Omit<SetupStep, "step">) =>
+      act(() =>
+        page.fake.emit({
+          kind: "event",
+          connection: 1,
+          name: "agents.setupStep",
+          data: { run: page.run.id, step, ...rest },
+        }),
+      );
+    const end = (rest: Partial<SetupRun>) =>
+      act(() =>
+        page.fake.emit({
+          kind: "event",
+          connection: 1,
+          name: "agents.setupChanged",
+          data: { run: { ...page.run, ended: 9, exitCode: 0, ...rest } },
+        }),
+      );
+    const started = () =>
+      act(async () => page.fake.replyTo("agents.setupStart", result({ run: page.run })));
+    return { ...page, step, end, started };
+  }
+
+  test("starts with one press, shows the page, the code and one field, and closes when it is done", async () => {
+    const { user, fake, run, output, step, end, started } = await open();
+    expect(requests(fake)).toEqual([{ agent: "future", action: "signIn" }]);
+    step(1, { code: "ABCD-EFGH" });
+    output("Open https://example.org/device", "https://example.org/device");
+    await started();
+    const dialog = within(screen.getByRole("dialog", { name: "Sign in to Future" }));
+    expect(dialog.getByText("ABCD-EFGH")).toBeTruthy();
+    expect(dialog.getByRole("link", { name: "Open the sign-in page" }).getAttribute("href")).toBe(
+      "https://example.org/device",
+    );
+    const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
+    await user.click(button("Copy"));
+    expect(await dialog.findByRole("button", { name: "Copied" })).toBeTruthy();
+    expect(copy).toHaveBeenCalledWith("ABCD-EFGH");
+    expect(dialog.queryByRole("textbox")).toBeNull();
+    expect(screen.getByText("Show details").closest("details")?.open).toBe(false);
+
+    step(2, { ask: { kind: "line", question: "Paste code here", secret: true } });
+    const field = dialog.getByLabelText<HTMLInputElement>("Paste code here");
+    expect(field.type).toBe("password");
+    expect(button("Continue").disabled).toBe(true);
+    await user.type(field, "made-up{Enter}");
+    expect(requests(fake)).toEqual([{ run: run.id, text: "made-up" }]);
+    expect(field.value).toBe("");
+    await act(async () => fake.replyTo("agents.setupInput", result({})));
+
+    end({ state: "succeeded", check: "ready" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  test("a choice is buttons, and an answer names the question it is for", async () => {
+    const { user, fake, run, step, started } = await open();
+    await started();
+    const ask = {
+      kind: "choice" as const,
+      question: "Select a method",
+      options: ["Account", "Key"],
+    };
+    step(4, { ask });
+    const group = within(screen.getByRole("group", { name: "Select a method" }));
+    await user.click(group.getByRole("button", { name: "Key" }));
+    expect(requests(fake)).toEqual([{ run: run.id, choice: 1, step: 4 }]);
+    await act(async () => fake.replyTo("agents.setupInput", result({})));
+    step(5, {
+      ask: { kind: "line", question: "Domain (blank for none)", secret: false, optional: true },
+    });
+    expect(screen.queryByRole("group", { name: "Select a method" })).toBeNull();
+    await user.click(button("Continue"));
+    expect(requests(fake)).toEqual([{ run: run.id, key: "enter" }]);
+  });
+
+  test("an unknown question is answered in the details, also with a key or without Enter", async () => {
+    const { user, fake, run, step, started } = await open();
+    await started();
+    step(1, { ask: { kind: "unknown" } });
+    expect(screen.getByText(/Future asks for something else/)).toBeTruthy();
+    await user.click(screen.getByText("Show details"));
+    await user.click(button("Press tab"));
+    expect(requests(fake)).toEqual([{ run: run.id, key: "tab" }]);
+    await act(async () => fake.replyTo("agents.setupInput", result({})));
+    await user.click(screen.getByRole("switch", { name: "Press Enter after it" }));
+    await user.type(screen.getByLabelText("Type into Future"), "q{Enter}");
+    expect(requests(fake)).toEqual([{ run: run.id, text: "q", raw: true }]);
+  });
+
+  test("a failure says what the agent said and tries again with one press, and Cancel stops and closes", async () => {
+    const { user, fake, run, step, end, started } = await open();
+    await started();
+    step(1, { problem: "Invalid code." });
+    end({ state: "failed", check: "signed-out", exitCode: 1 });
+    expect(screen.getByRole("alert").textContent).toBe(
+      "Signing in to Future did not work.Invalid code.",
+    );
+    await act(async () => {
+      while (fake.waiting().includes("agents.list"))
+        fake.replyTo("agents.list", result({ agents: [guided] }));
+    });
+    await user.click(button("Try again"));
+    expect(fake.waiting()).toContain("agents.setupStart");
+    const again = { ...run, id: crypto.randomUUID() };
+    await act(async () => fake.replyTo("agents.setupStart", result({ run: again })));
+    await user.click(button("Cancel"));
+    expect(requests(fake)).toEqual([{ run: again.id }]);
+    end({ id: again.id, state: "stopped", check: "signed-out", exitCode: null });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  });
+
+  test("a refused start says why and can be tried again", async () => {
+    const { user, fake } = await open();
+    await act(async () =>
+      fake.replyTo("agents.setupStart", {
+        outcome: "error",
+        code: "session_busy",
+        message: "A session of Future is working.",
+      }),
+    );
+    expect(screen.getByRole("alert").textContent).toBe("A session of Future is working.");
+    await user.click(button("Try again"));
+    expect(requests(fake)).toEqual([{ agent: "future", action: "signIn" }]);
+  });
+
+  test("a provider is chosen first, from the common ones or by its name", async () => {
+    const commonProviders = [{ id: "acme", name: "Acme" }];
+    const { user, fake } = await open({
+      ...guided,
+      setup: {
+        install: null,
+        signIn: { ...signIn, command: "future login <provider>", provider: true, commonProviders },
+      },
+    });
+    expect(fake.waiting()).toEqual([]);
+    await user.type(screen.getByLabelText("Another provider"), "no spaces");
+    expect(button("Continue").disabled).toBe(true);
+    await user.click(button("Acme"));
+    expect(requests(fake)).toEqual([{ agent: "future", action: "signIn", provider: "acme" }]);
+  });
+
+  test("a common provider of Pi signs in with an account when it has them, and else with a key", async () => {
+    const { user, fake } = await piDialog({
+      ...futurePi,
+      setup: {
+        install: null,
+        signIn: {
+          ...futurePi.setup.signIn,
+          steps: true,
+          commonProviders: [
+            { id: "first", name: "First" },
+            { id: "studio", name: "Studio" },
+            { id: "gone", name: "Gone" },
+          ],
+        },
+      },
+    });
+    expect(screen.queryByRole("button", { name: "Gone" })).toBeNull();
+    await user.click(button("First"));
+    expect(requests(fake)).toEqual([{ agent: "future", action: "signIn", provider: "first" }]);
+    await act(async () =>
+      fake.replyTo("agents.setupStart", {
+        outcome: "error",
+        code: "invalid_params",
+        message: "Not now",
+      }),
+    );
+    await user.click(button("Studio"));
+    expect(requests(fake)).toContainEqual({
+      agent: "future",
+      action: "signIn",
+      provider: "studio",
+      apiKey: true,
+    });
+  });
+
+  test("the common providers can be used when the list of all of them fails", async () => {
+    const commonProviders = [
+      { id: "acme", name: "Acme" },
+      { id: "keyed", name: "Keyed", apiKey: true as const },
+    ];
+    const { user, fake } = await pageWith({
+      ...futurePi,
+      setup: {
+        install: null,
+        signIn: { ...futurePi.setup.signIn, steps: true, commonProviders },
+      },
+    });
+    await act(async () => fake.replyTo("agents.setupRuns", result({ runs: [] })));
+    await user.click(button(/^Sign in /));
+    expect(screen.getByRole("combobox", { name: "Provider" }).textContent).toContain(
+      "Loading providers…",
+    );
+    expect(button("Acme").matches(":disabled")).toBe(true);
+    const failure = { outcome: "error", code: "internal", message: "No list" } as const;
+    await act(async () => fake.replyTo("agents.setupProviders", failure));
+    expect(screen.getByRole("alert").textContent).toBe("No list");
+    await user.click(button("Keyed"));
+    expect(requests(fake)).toEqual([
+      { agent: "future", action: "signIn", provider: "keyed", apiKey: true },
+    ]);
+    await act(async () => fake.replyTo("agents.setupStart", failure));
+    await user.click(button("Acme"));
+    expect(requests(fake)).toEqual([{ agent: "future", action: "signIn", provider: "acme" }]);
+  });
+});
+
+test("Pi defaults to account login when available, and adding a provider starts key login immediately", async () => {
+  const { user, fake } = await piDialog();
+  expect(screen.queryByText(/Pi's own sign-in/)).toBeNull();
+  expect(document.querySelector("pre")).toBeNull();
+  await user.click(screen.getByRole("combobox", { name: "Provider" }));
+  await user.click(await screen.findByRole("option", { name: "first" }));
+  expect(screen.getByLabelText<HTMLInputElement>("Account").checked).toBe(true);
+  expect(screen.queryByText("Remove provider")).toBeNull();
+  await user.click(button("Add a provider"));
+  for (const [field, text] of [
+    [screen.getByLabelText("Provider ID"), "local"],
+    [screen.getByLabelText("Address"), "http://localhost:9000"],
+    [screen.getByLabelText(/Model IDs/), "a, b"],
+  ] as const) {
+    await user.click(field);
+    await user.paste(text);
+  }
+  await user.click(button("Add and sign in with API key"));
+  expect(fake.requests[0]?.params).toEqual({
+    agent: "pi",
+    action: "add",
+    provider: {
+      id: "local",
+      baseUrl: "http://localhost:9000",
+      api: "openai-completions",
+      models: ["a", "b"],
+    },
+  });
+  await act(async () =>
+    fake.replyTo("agents.setupProviders", result({ providers: [{ ...studio, id: "local" }] })),
+  );
+  expect(fake.requests[0]?.params).toEqual({
+    agent: "pi",
+    action: "signIn",
+    provider: "local",
+    apiKey: true,
+  });
+});
+
+test("removal asks in the adapter's name and clears the selected provider", async () => {
+  const { user, fake } = await piDialog(futurePi);
+  await user.click(screen.getByRole("combobox", { name: "Provider" }));
+  await user.click(await screen.findByRole("option", { name: "studio" }));
+  await user.click(button("Remove provider"));
+  expect(screen.getByText("Sign out of studio and remove its models from Future?")).toBeTruthy();
+  expect(button("Start").disabled).toBe(true);
+  await user.click(button("Sign out and remove"));
+  expect(fake.requests[0]?.params).toEqual({ agent: "future", action: "remove", id: "studio" });
+  await act(async () => fake.replyTo("agents.setupProviders", result({ providers: [] })));
+  expect(screen.queryByText("Remove provider")).toBeNull();
+  expect(button("Start").disabled).toBe(true);
+});
+
+describe("an agent's settings and models", () => {
+  const readyAgent = (id: string, name: string): Agent => ({
+    id,
+    name,
+    state: "ready",
+    version: null,
+    message: null,
+    modes: [{ mode: "ask", enforcedBy: "agent" }],
+    capabilities: { ...noCapabilities, models: true },
+  });
+  const model = (id: string, name: string, isDefault = false): Model => ({
+    id,
+    name,
+    description: null,
+    isDefault,
+    levels: [],
+  });
+
+  function app(
+    newSessionAgent: typeof sampleSettings.newSessionAgent = null,
+    agentPreferences: typeof sampleSettings.agentPreferences = {},
+  ) {
+    const source = createMockSource(
+      {
+        projects: [project("p1", "alpha")],
+        sessions: [],
+        settings: { ...sampleSettings, newSessionAgent, agentPreferences },
+      },
+      {
+        agents: [readyAgent("claudecode", "Claude Code"), readyAgent("codex", "Codex")],
+        models: {
+          claudecode: [model("opus", "Opus", true), model("sonnet", "Sonnet")],
+          codex: [model("large", "Large", true), model("small", "Small")],
+        },
+      },
+    );
+    return {
+      start: vi.spyOn(source, "startSession"),
+      update: vi.spyOn(source, "updateSettings"),
+      ...renderApp({ source }),
+    };
+  }
+
+  type Page = ReturnType<typeof within>;
+
+  async function codexDetail(user: ReturnType<typeof app>["user"]) {
+    act(() => openSettings("agents"));
+    const page = within(await screen.findByRole("dialog", { name: "Agents" }));
+    await user.click(await page.findByRole("button", { name: "Codex" }));
+    await page.findByRole("switch", { name: "Show Small in the picker" });
+    return page;
+  }
+
+  async function turnOff(user: ReturnType<typeof app>["user"], page: Page) {
+    await user.click(page.getByRole("button", { name: "Actions for Codex" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Turn off" }));
+  }
+
+  async function fill(user: ReturnType<typeof app>["user"], field: HTMLElement, text: string) {
+    await user.click(field);
+    await user.paste(text);
+  }
+
+  const popup = () => within(screen.getByRole("dialog", { name: "Agent and model" }));
+
+  async function pickerOutsideSettings(user: ReturnType<typeof app>["user"]) {
+    act(() => closeSettings());
+    await user.click(await screen.findByRole("button", { name: /^Agent and model, / }));
+    return popup();
+  }
+
+  test("the list says how many models an agent has, and how many are shown once one is hidden", async () => {
+    const { user } = app();
+    act(() => openSettings("agents"));
+    const page = within(await screen.findByRole("dialog", { name: "Agents" }));
+    const codex = within(await page.findByRole("group", { name: "Codex" }));
+    await codex.findByText(/\b2 models$/);
+    await codexDetail(user);
+    await user.click(page.getByRole("switch", { name: "Show Small in the picker" }));
+    await user.click(page.getByRole("button", { name: /^Agents on / }));
+    await page.findByText(/1 of 2 models shown/);
+  });
+
+  const startsWithClaude = {
+    agent: "claudecode",
+    model: "sonnet",
+    thinkingLevel: null,
+    fast: false,
+  };
+
+  test("a turned-off agent leaves the picker", async () => {
+    const { user } = app(startsWithClaude);
+    const page = await codexDetail(user);
+    await turnOff(user, page);
+    await page.findByText(/Turned off/);
+    const picker = await pickerOutsideSettings(user);
+    expect(picker.queryByRole("button", { name: "Codex" })).toBeNull();
+    expect(picker.getByRole("button", { name: "Claude Code" })).toBeTruthy();
+  });
+
+  test("a turned-off agent is in the picker again once it is turned on", async () => {
+    const { user, source } = app(startsWithClaude);
+    const models = await codexDetail(user);
+    await turnOff(user, models);
+    await user.click(await models.findByRole("button", { name: "Turn on" }));
+    expect(models.getByText("2 models")).toBeTruthy();
+    expect(source.getState()?.settings?.agentPreferences).toEqual({});
+    const picker = await pickerOutsideSettings(user);
+    expect(picker.getByRole("button", { name: "Codex" })).toBeTruthy();
+  });
+
+  test("a hidden model is not in the picker", async () => {
+    const { user } = app(startsWithClaude, { codex: { hidden: ["small"] } });
+    const picker = await pickerOutsideSettings(user);
+    await user.click(await picker.findByRole("button", { name: "Codex" }));
+    expect(await picker.findByRole("button", { name: /^Large/ })).toBeTruthy();
+    expect(picker.queryByRole("button", { name: /^Small/ })).toBeNull();
+  });
+
+  test("a model that was hidden comes back in its saved place", async () => {
+    const { user, update, source } = app(startsWithClaude);
+    const models = await codexDetail(user);
+    const large = models.getByText("Large").closest("li")!;
+    expect(within(large).getByText("Default")).toBeTruthy();
+    await user.click(models.getByRole("switch", { name: "Show Small in the picker" }));
+    expect(update).toHaveBeenLastCalledWith({
+      agentPreferences: { codex: { hidden: ["small"] } },
+      changed: { agentPreferences: ["codex/hidden"] },
+    });
+    await models.findByText("1 of 2 shown");
+    await user.click(models.getByRole("button", { name: "Actions for Small" }));
+    await user.click(await screen.findByRole("menuitem", { name: "Move up" }));
+    await waitFor(() =>
+      expect(source.getState()?.settings?.agentPreferences).toEqual({
+        codex: { hidden: ["small"], order: ["small", "large"] },
+      }),
+    );
+    await user.click(models.getByRole("button", { name: "Show all, Models" }));
+    const picker = await pickerOutsideSettings(user);
+    await user.click(picker.getByRole("button", { name: "Codex" }));
+    const rows = picker
+      .getAllByRole("button", { name: /^(Small|Large)/ })
+      .map((row) => row.textContent);
+    expect(rows).toEqual([expect.stringMatching(/^Small/), expect.stringMatching(/^Large/)]);
+  });
+
+  test("the agent that new sessions start with cannot be turned off", async () => {
+    const { user } = app(startsWithClaude);
+    act(() => openSettings("agents"));
+    const agents = within(await screen.findByRole("dialog", { name: "Agents" }));
+    await user.click(await agents.findByRole("button", { name: "Claude Code" }));
+    await user.click(agents.getByRole("button", { name: "Actions for Claude Code" }));
+    const off = await screen.findByRole("menuitem", { name: /^Turn off/ });
+    expect(off.getAttribute("aria-disabled")).toBe("true");
+    expect(off.textContent).toContain("New sessions start with it.");
+  });
+
+  test("an added model shows as added and starts a session", async () => {
+    const { user, source, start } = app(startsWithClaude);
+    const detail = await codexDetail(user);
+    await fill(user, detail.getByRole("textbox", { name: "Model id for Codex" }), "fresh-1");
+    await fill(user, detail.getByRole("textbox", { name: "Display name, optional" }), "Fresh");
+    await user.click(detail.getByRole("button", { name: "Add" }));
+    await waitFor(() =>
+      expect(source.getState()?.settings?.agentPreferences?.codex?.added).toEqual([
+        { id: "fresh-1", name: "Fresh" },
+      ]),
+    );
+    await detail.findByRole("switch", { name: "Show Fresh in the picker" });
+    expect(detail.getByText("Added")).toBeTruthy();
+    const picker = await pickerOutsideSettings(user);
+    await user.click(picker.getByRole("button", { name: "Codex" }));
+    await user.click(picker.getByRole("button", { name: /^Fresh/ }));
+    await fill(user, screen.getByRole("textbox", { name: "Message" }), "hello");
+    await user.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(start).toHaveBeenCalled());
+    expect(start.mock.calls[0]![0]).toMatchObject({ agent: "codex", model: "fresh-1" });
+    expect(await start.mock.results[0]!.value).toMatchObject({ outcome: "started" });
+  });
+
+  async function openVariables(user: ReturnType<typeof app>["user"]) {
+    const page = await codexDetail(user);
+    const advanced = page.getByText("Advanced").closest("details")!;
+    expect(advanced.open).toBe(false);
+    await user.click(page.getByText("Advanced"));
+    const variables = within(page.getByRole("region", { name: "Environment variables" }));
+    const add = async () => {
+      await user.click(variables.getByRole("button", { name: "Add variable" }));
+      return within(variables.getByRole("form", { name: "New variable" }));
+    };
+    return { page, variables, add };
+  }
+
+  test("Advanced is closed at first, keeps a refused variable in its form with the reason, checks the agent again after a save, and keeps a plain variable in full", async () => {
+    const { user, update, source } = app();
+    update.mockResolvedValueOnce(failed("The server refused the variable."));
+    const list = vi.spyOn(source, "listAgents");
+    const models = vi.spyOn(source, "listModels");
+    const { variables, add } = await openVariables(user);
+    const form = await add();
+    await fill(user, form.getByRole("textbox", { name: "Name" }), "REGION");
+    await fill(user, form.getByRole("textbox", { name: "Value" }), "eu west");
+    await user.click(form.getByRole("button", { name: "Save" }));
+    expect((await variables.findByRole("alert")).textContent).toBe(
+      "The server refused the variable.",
+    );
+    expect(variables.getByRole("form", { name: "New variable" })).toBeTruthy();
+    await user.click(form.getByRole("button", { name: "Save" }));
+    expect(update).toHaveBeenLastCalledWith({
+      agentPreferences: { codex: { env: [{ name: "REGION", value: "eu west" }] } },
+      changed: { agentPreferences: ["codex/env/REGION"] },
+    });
+    await variables.findByText("eu west");
+    await waitFor(() => expect(list).toHaveBeenCalledWith(true));
+    expect(models).toHaveBeenCalledWith("codex");
+  });
+
+  test("a secret variable is kept by its name only, and stays when a plain one is removed", async () => {
+    const { user, source } = app(null, { codex: { env: [{ name: "REGION", value: "eu west" }] } });
+    const setSecret = vi.spyOn(source, "setAgentSecret");
+    const { page, variables, add } = await openVariables(user);
+    expect(variables.getByText("eu west")).toBeTruthy();
+    const form = await add();
+    await fill(user, form.getByRole("textbox", { name: "Name" }), "SERVICE_TOKEN");
+    await user.click(form.getByRole("switch", { name: "Secret" }));
+    await fill(user, form.getByLabelText("Secret value"), "abc-token");
+    await user.click(form.getByRole("button", { name: "Save" }));
+    expect(setSecret).toHaveBeenLastCalledWith("codex", "SERVICE_TOKEN", "abc-token");
+    await variables.findByText("Saved");
+    expect(page.queryByText(/abc-token/)).toBeNull();
+    expect(variables.getByRole("button", { name: "Replace SERVICE_TOKEN" })).toBeTruthy();
+
+    await user.click(variables.getByRole("button", { name: "Remove REGION" }));
+    await waitFor(() =>
+      expect(
+        source.getState()?.settings?.agentPreferences?.codex?.env?.map(({ name }) => name),
+      ).toEqual(["SERVICE_TOKEN"]),
+    );
+  });
+});
+
+describe("the models of an agent", () => {
+  const model = (id: string, name: string, provider?: string, isDefault = false): Model => ({
+    id,
+    name,
+    description: null,
+    isDefault,
+    levels: [],
+    ...(provider && { provider }),
+  });
+  const some = [
+    model("anthropic/opus", "Claude Opus", "Anthropic", true),
+    model("anthropic/haiku", "Claude Haiku", "Anthropic"),
+    model("openai/large", "GPT Large", "OpenAI"),
+    model("openai/small", "GPT Small", "OpenAI"),
+    model("openrouter/kimi", "Kimi", "OpenRouter"),
+    model("openrouter/glm", "GLM", "OpenRouter"),
+  ];
+  const agent: Agent = {
+    id: "opencode",
+    name: "OpenCode",
+    state: "ready",
+    version: "1.4.2",
+    message: null,
+    modes: null,
+    capabilities: { ...noCapabilities, models: true },
+  };
+
+  async function start(models: Model[] = some) {
+    const source = createMockSource(
+      { projects: [], sessions: [], settings: { ...sampleSettings, newSessionAgent: null } },
+      { agents: [agent], models: { opencode: models } },
+    );
+    const { user } = renderApp({ source });
+    act(() => openAgentSettings("opencode", undefined));
+    await screen.findByRole("switch", { name: `Show ${models[0]!.name} in the picker` });
+    const shown = () =>
+      screen
+        .queryAllByRole("switch", { name: /in the picker$/ })
+        .map((each) => each.getAttribute("aria-label")!.replace(/^Show | in the picker$/g, ""));
+    const hidden = () => source.getState()?.settings?.agentPreferences?.opencode?.hidden ?? [];
+    return { user, source, shown, hidden };
+  }
+
+  test("are found by a word, by provider, and by being shown or starred, and stay in place when that changes", async () => {
+    const { user, shown } = await start();
+    const search = screen.getByRole("searchbox", { name: "Search the models of OpenCode" });
+    await user.type(search, "claude");
+    expect(shown()).toEqual(["Claude Opus", "Claude Haiku"]);
+    await user.type(search, " nothing");
+    expect(screen.getByText("No model matches.")).toBeTruthy();
+    await user.clear(search);
+    await user.click(screen.getByRole("combobox", { name: "Provider" }));
+    await user.click(await screen.findByRole("option", { name: "OpenAI" }));
+    expect(shown()).toEqual(["GPT Large", "GPT Small"]);
+    await user.click(screen.getByRole("button", { name: "Favorite GPT Small" }));
+    await user.click(screen.getByRole("button", { name: "Starred" }));
+    expect(shown()).toEqual(["GPT Small"]);
+    await user.click(screen.getByRole("button", { name: "Shown" }));
+    await user.click(screen.getByRole("switch", { name: "Show GPT Large in the picker" }));
+    await screen.findByText("1 of 2 shown");
+    expect(shown()).toEqual(["GPT Large", "GPT Small"]);
+    await user.click(screen.getByRole("button", { name: "All" }));
+    await user.click(screen.getByRole("button", { name: "Shown" }));
+    expect(shown()).toEqual(["GPT Small"]);
+  });
+
+  test("Hide all takes what the search leaves, keeps the one new sessions start with and says so, and can be undone", async () => {
+    const { user, hidden } = await start();
+    await user.click(screen.getByRole("button", { name: "Hide all, Anthropic" }));
+    expect(
+      await screen.findByText("1 hidden. Claude Opus stays: new sessions start with it."),
+    ).toBeTruthy();
+    expect(hidden()).toEqual(["anthropic/haiku"]);
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(hidden()).toEqual([]));
+    expect(screen.queryByRole("button", { name: "Undo" })).toBeNull();
+    await user.type(screen.getByRole("searchbox", { name: /^Search the models/ }), "kimi");
+    await user.click(screen.getByRole("button", { name: "Hide all, OpenRouter" }));
+    await screen.findByText("1 hidden.");
+    expect(hidden()).toEqual(["openrouter/kimi"]);
+  });
+
+  test("after Hide all everywhere, a few can be shown again, new ones stay off, and Show all takes that back", async () => {
+    const { user, source } = await start();
+    const only = () => source.getState()?.settings?.onlyModels?.opencode;
+    expect(screen.getByText(/New ones start switched on\.$/)).toBeTruthy();
+    for (const name of ["Anthropic", "OpenAI", "OpenRouter"])
+      await user.click(await screen.findByRole("button", { name: "Hide all, " + name }));
+    await screen.findByText(/New ones start switched off\.$/);
+    expect(only()).toEqual(["anthropic/opus"]);
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await screen.findByText(/New ones start switched on\.$/);
+    expect(only()).toBeUndefined();
+    await user.click(screen.getByRole("button", { name: "Hide all, OpenRouter" }));
+    await screen.findByText(/New ones start switched off\.$/);
+    await user.click(screen.getByRole("switch", { name: "Show Kimi in the picker" }));
+    await waitFor(() => expect(only()).toEqual(["anthropic/opus", "openrouter/kimi"]));
+    for (const name of ["Anthropic", "OpenAI", "OpenRouter"])
+      await user.click(await screen.findByRole("button", { name: "Show all, " + name }));
+    await screen.findByText(/New ones start switched on\.$/);
+    expect(only()).toBeUndefined();
+  });
+
+  test("a model that new sessions start with is not switched off without a word", async () => {
+    const { user } = await start();
+    await user.click(screen.getByRole("switch", { name: "Show Claude Opus in the picker" }));
+    await screen.findByText("Claude Opus is switched off, but new sessions start with it.");
+  });
+
+  test("a long list shows the first of each provider until the rest is asked for, and a search looks through all", async () => {
+    const many = Array.from({ length: 60 }, (_, i) =>
+      model("p/m" + i, "Model " + i, i % 2 ? "Odd" : "Even"),
+    );
+    const { user, shown } = await start(many);
+    expect(shown()).toHaveLength(20);
+    await user.click(screen.getByRole("button", { name: "20 more from Odd" }));
+    expect(shown()).toHaveLength(40);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: "Favorite Model 21" }));
+    await user.type(screen.getByRole("searchbox", { name: /^Search the models/ }), "58");
+    expect(shown()).toEqual(["Model 58"]);
+  });
+});
+
+describe("the agents of several computers", () => {
+  const long = "a computer with a name that is much too long for a small tab";
+
+  async function start({ away = false } = {}) {
+    const local = localSummary(connectedState(1), { name: "desk" });
+    const state = away
+      ? ({ ...onLocal, state: "not-running", connectedBefore: true, machine: forgeId } as const)
+      : connectedState(1, "1", [], forgeId);
+    const machines = fakeMachines([local, sshSummary(forgeId, long, undefined, { state })]);
+    const a = fakeServer(local.state);
+    const b = fakeServer(state);
+    machines.part.server = (id) => (id === "local" ? a.server : b.server);
+    const desktop = { machines: machines.part, server: a.server };
+    const workspace = createWorkspace(desktop);
+    const { user } = renderApp({ workspace, desktop });
+    const live = away ? [a] : [a, b];
+    await waitFor(() => {
+      for (const fake of live) expect(fake.waiting()).toContain("directory.subscribe");
+    });
+    await act(async () => {
+      for (const fake of live)
+        fake.subscribed(1, { epoch: "e", seq: 1, reset: true, entities: [] });
+    });
+    const answer = async (fake: typeof a, agents: readonly Agent[]) => {
+      await waitFor(() => expect(fake.waiting()).toContain("agents.list"));
+      await act(async () => fake.replyTo("agents.list", result({ agents: [...agents] })));
+    };
+    return { user, a, b, answer, machines };
+  }
+
+  const tab = (name: RegExp) => screen.getByRole("tab", { name });
+  const chosen = () =>
+    screen.getAllByRole("tab").map((each) => each.getAttribute("aria-selected") === "true");
+
+  test("each has a tab that says whether it is connected, and the chosen one stays while Settings is open", async () => {
+    const { user, a, b, answer } = await start();
+    await answer(a, [target]);
+    act(() => openSettings("agents"));
+    await waitFor(() => expect(chosen()).toEqual([true, false]));
+    expect(await screen.findByRole("tab", { name: /^desk, Connected$/ })).toBeTruthy();
+    expect(tab(/much too long/).title).toBe(long);
+    await user.click(tab(/much too long/));
+    await answer(b, [{ ...target, state: "missing" }]);
+    expect(await screen.findByRole("heading", { name: `No agents on ${long} yet` })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Install Future" }).textContent).toBe("Install");
+    act(() => openSettings("general"));
+    act(() => openSettings("agents"));
+    expect(chosen()).toEqual([false, true]);
+    act(() => closeSettings());
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    act(() => openSettings("agents"));
+    await waitFor(() => expect(chosen()).toEqual([true, false]));
+  });
+
+  test("a link to an agent opens its page on its computer, and the way back leads to that computer's list", async () => {
+    const { user, b, answer } = await start();
+    act(() => openAgentSettings("future", forgeId));
+    await answer(b, [target]);
+    expect(await screen.findByRole("heading", { name: "Future" })).toBeTruthy();
+    expect(screen.queryByRole("tab")).toBeNull();
+    await user.click(screen.getByRole("button", { name: `Agents on ${long}` }));
+    expect(chosen()).toEqual([false, true]);
+    await waitFor(() =>
+      expect(document.activeElement).toBe(screen.getByRole("button", { name: "Future" })),
+    );
+    await user.keyboard("{Enter}");
+    await waitFor(() =>
+      expect(document.activeElement).toBe(
+        screen.getByRole("button", { name: `Agents on ${long}` }),
+      ),
+    );
+  });
+
+  test("one that is away says so and can be connected again", async () => {
+    const { user, machines } = await start({ away: true });
+    act(() => openAgentSettings("future", forgeId));
+    expect(await screen.findByText(`Connect to ${long} to see its agents.`)).toBeTruthy();
+    const notice = within(
+      within(screen.getByRole("dialog", { name: "Agents" })).getByRole("region", {
+        name: "Connection",
+      }),
+    );
+    await user.click(notice.getByRole("button", { name: "Try again" }));
+    expect(machines.mocks.retry).toHaveBeenCalledWith(forgeId);
+  });
+});

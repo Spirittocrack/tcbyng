@@ -1,0 +1,584 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.*
+import androidx.compose.ui.text.style.TextDecoration
+import io.github.wilsonwan.whaleshark.protocol.*
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.*
+import org.junit.Test
+
+class ConversationRulesTest {
+    @Test
+    fun githubBlocksAndInlineFormatting() = runTest {
+        val body =
+            parseMarkdown(
+                """
+                # Hello
+
+                *a* **b** ~~c~~ `d` <i>literal</i>
+
+                > quote
+
+                1. one
+                   - [x] two
+                   - [ ] three
+
+                ---
+
+                | A | B |
+                |---|---|
+                | x | y |
+
+                ```kt
+                val a = 1
+
+                ```
+
+                    indented
+                """
+                    .trimIndent()
+            )
+        val heading = body.first() as MarkdownBlock.Prose
+        assertTrue(heading.heading)
+        assertEquals("Hello", heading.text.text.trim())
+        val prose = (body[1] as MarkdownBlock.Prose).text
+        assertEquals("a b c d <i>literal</i>", prose.text)
+        val styles = prose.spanStyles.map { it.item }
+        assertEquals(FontStyle.Italic, styles[0].fontStyle)
+        assertEquals(FontWeight.Bold, styles[1].fontWeight)
+        assertEquals(TextDecoration.LineThrough, styles[2].textDecoration)
+        assertEquals(FontFamily.Monospace, styles[3].fontFamily)
+        assertEquals("│", (body[2] as MarkdownBlock.Indented).marker)
+        val list = body[3] as MarkdownBlock.Indented
+        assertEquals("1.", list.marker)
+        assertEquals(
+            listOf("☑", "☐"),
+            list.body.filterIsInstance<MarkdownBlock.Indented>().map { it.marker },
+        )
+        assertEquals(MarkdownBlock.Rule, body[4])
+        assertEquals(
+            listOf(listOf("A", "B"), listOf("x", "y")),
+            (body[5] as MarkdownBlock.Table).rows.map { row -> row.map { it.text.trim() } },
+        )
+        assertEquals(MarkdownBlock.Code("kt", "val a = 1\n"), body[6])
+        assertEquals(MarkdownBlock.Code(null, "indented"), body[7])
+    }
+
+    @Test
+    fun linksImagesAndUnsupportedSchemes() = runTest {
+        val body =
+            parseMarkdown(
+                "[x](http://a.b) ![whale](https://a.b/c) [bad](javascript:alert(1)) [file](file:///x) <https://a.b>"
+            )
+        val text = (body.single() as MarkdownBlock.Prose).text
+        assertEquals(
+            "x whale https://a.b/c bad javascript:alert(1) file file:///x https://a.b",
+            text.text,
+        )
+        assertEquals(
+            listOf("http://a.b", "https://a.b/c", "https://a.b"),
+            text.getStringAnnotations("address", 0, text.length).map { it.item },
+        )
+    }
+
+    private fun source(i: Int, rev: Long = 1) =
+        MarkdownSource("$i", listOf("$i" to rev), "body $i", true)
+
+    @Test
+    fun shortCompletedProseMatchesMarkdownAndUncertainTextWaitsForTheParser() = runTest {
+        val finished = source(1).copy(streaming = false)
+        for (body in
+            listOf(
+                "Ready.",
+                "It’s done (2 tests).\n\nThe next step is a re-check.",
+                "Café: number 42, ready!",
+                "A".repeat(1024),
+                List(8) { "Short." }.joinToString("\n\n"),
+            )) assertEquals(parseMarkdown(body), finished.copy(text = body).plain)
+        assertNull(source(1).plain)
+        assertNull(finished.copy(reveal = true).plain)
+        for (body in
+            listOf(
+                "",
+                "A".repeat(1025),
+                List(9) { "Short." }.joinToString("\n\n"),
+                "    code",
+                "A line  \nbreak",
+                "Heading\n---",
+                "1. numbered",
+                "Before\n\n- list",
+                "A **strong** opinion",
+                "A `command`",
+                "A [link](https://example.org)",
+                "An address https://example.org",
+                "Hidden \u202etext",
+            )) assertNull(body.take(40), finished.copy(text = body).plain)
+    }
+
+    @Test
+    fun cachedRepliesMatchTheIdAndAllJoinedRevisions() = runTest {
+        val joined =
+            source(1)
+                .copy(
+                    revisions = listOf("a" to 1L, "b" to 2L),
+                    text = "**together**",
+                    streaming = false,
+                )
+        val cache = MarkdownCache()
+        assertNull(cache.cached(joined))
+        val parsed = cache.read(joined)
+        assertSame(parsed, cache.cached(joined.copy()))
+        assertNull(cache.cached(joined.copy(id = "other")))
+        assertNull(cache.cached(joined.copy(revisions = listOf("a" to 1L, "b" to 3L))))
+        assertNull(cache.cached(joined.copy(revisions = joined.revisions.drop(1))))
+    }
+
+    @Test
+    fun parsingThrottlesNewRevisionsAndEvictsTheLeastRecentlyUsed() = runTest {
+        val calls = mutableListOf<String>()
+        val cache =
+            MarkdownCache(
+                {
+                    calls.add(it)
+                    emptyList()
+                },
+                { 0L },
+                StandardTestDispatcher(testScheduler),
+            )
+        repeat(200) { cache.read(source(it)) }
+        cache.read(source(0))
+        assertEquals(200, calls.size)
+        cache.read(source(200))
+        cache.read(source(0))
+        cache.read(source(1))
+        assertEquals(listOf("body 200", "body 1"), calls.drop(200))
+        for (rev in 2L..3L) {
+            assertNull(kotlinx.coroutines.withTimeoutOrNull(249) { cache.read(source(0, rev)) })
+            assertNotNull(kotlinx.coroutines.withTimeoutOrNull(251) { cache.read(source(0, rev)) })
+        }
+        assertEquals(204, calls.size)
+    }
+
+    @Test
+    fun parsesALargeStreamingReplyOffTheCallingThread() = runTest {
+        val caller = Thread.currentThread()
+        val cache =
+            MarkdownCache(
+                parse = {
+                    assertNotSame(caller, Thread.currentThread())
+                    parseMarkdown(it)
+                }
+            )
+        val body = "a".repeat(1024 * 1024 - 256)
+        val reply = source(1).copy(text = "**$body**")
+        val text = (cache.read(reply).single() as MarkdownBlock.Prose).text
+        assertEquals(body, text.text)
+        assertEquals(FontWeight.Bold, text.spanStyles.single().item.fontWeight)
+    }
+
+    @Test
+    fun unplaceableTextFallsBackToSource() = runTest {
+        val cache = MarkdownCache(parse = { error("unplaced") })
+        assertEquals(listOf(MarkdownBlock.Prose(AnnotatedString("body 1"))), cache.read(source(1)))
+    }
+
+    @Test
+    fun splitReplyKeepsItsRevisionsAndFormattingAcrossTheJoin() = runTest {
+        fun item(i: Int, text: String, model: String? = null, author: String = "Agent") =
+            TimelineItem(
+                "a$i",
+                i.toLong(),
+                10L + i,
+                1,
+                ItemContent.Agent(author, model, text, i == 2),
+                1,
+            )
+        val rows =
+            conversationRows(
+                listOf(
+                    item(1, "**bo"),
+                    item(2, "ld**"),
+                    item(3, "other", "model"),
+                    item(4, "another", "model", "Someone"),
+                )
+            )
+        assertEquals(3, rows.size)
+        val reply = checkNotNull(rows.first().markdown)
+        assertEquals(listOf("a1" to 11L, "a2" to 12L), reply.revisions)
+        assertTrue(reply.streaming)
+        val text = (parseMarkdown(reply.text).single() as MarkdownBlock.Prose).text
+        assertEquals("bold", text.text)
+        assertEquals(FontWeight.Bold, text.spanStyles.single().item.fontWeight)
+    }
+
+    @Test
+    fun toolWordsForEachStatusAndKind() {
+        val output = ToolOutput(null, false)
+        fun edit(kind: ChangeKind) =
+            Tool.Edit(
+                listOf(
+                    FileChange(
+                        kind,
+                        "f",
+                        if (kind == ChangeKind.RENAMED) "g" else null,
+                        true,
+                        null,
+                        0,
+                    )
+                ),
+                0,
+            )
+        val cases =
+            listOf(
+                Triple(Tool.Command("test", output, 3), "Running test", "Ran test"),
+                Triple(Tool.Read("f", Lines(2, 4)), "Reading f lines 2–4", "Read f lines 2–4"),
+                Triple(
+                    Tool.Search("q\r\nmore", "p\nmore", 2, output),
+                    "Searching q in p",
+                    "Searched q in p",
+                ),
+                Triple(Tool.Fetch("url", output), "Fetching url", "Fetched url"),
+                Triple(Tool.Other("tool", "detail", null, output), "tool detail", "tool detail"),
+                Triple(edit(ChangeKind.ADDED), "Creating f", "Created f"),
+                Triple(edit(ChangeKind.MODIFIED), "Editing f", "Edited f"),
+                Triple(edit(ChangeKind.DELETED), "Deleting f", "Deleted f"),
+                Triple(edit(ChangeKind.RENAMED), "Renaming g → f", "Renamed g → f"),
+            )
+        for ((tool, running, past) in cases) for (status in ToolStatus.entries) {
+            val live = status == ToolStatus.RUNNING
+            val line = ItemContent.ToolRun(tool, status, if (live) null else 65999).line()
+            val extra =
+                when (tool) {
+                    is Tool.Command -> ", Exit 3"
+                    is Tool.Search -> ", 2 results"
+                    else -> ""
+                }
+            val word =
+                when {
+                    status == ToolStatus.CANCELLED -> "stopped"
+                    status == ToolStatus.DONE && tool is Tool.Command -> "failed"
+                    else -> status.name.lowercase()
+                }
+            assertEquals(word == "failed", line.problem)
+            val ended = status == ToolStatus.DECLINED || status == ToolStatus.CANCELLED
+            val words =
+                when {
+                    live -> "$running, $word"
+                    ended && tool !is Tool.Other ->
+                        word.replaceFirstChar(Char::uppercase) + " " + past.substringAfter(' ')
+                    else -> "$past, $word"
+                }
+            assertEquals(words + extra + if (live) "" else ", 1m 05s", line.name)
+        }
+        assertEquals(
+            listOf("0.0s", "9.9s", "10s", "59s", "1m 00s"),
+            listOf(0L, 9999, 10000, 59999, 60000).map(::duration),
+        )
+    }
+
+    @Test
+    fun outputHandlesRewritesEscapesAndLimits() {
+        val raw =
+            "start\rgo\r\n\u001b[31mred\u001b[0m\u001b]title\u0007\u009b1m!\b\nX🐋\bY\u009dtitle\u009c\n"
+        assertEquals(OutputLines("go\nred\nXY", 0), cleanOutput(raw))
+        val lines = (1..2003).map(Int::toString)
+        assertEquals(
+            OutputLines(lines.drop(3).joinToString("\n"), 3),
+            cleanOutput(lines.joinToString("\n")),
+        )
+        val large = "x".repeat(1024 * 1024 - 175)
+        assertEquals(OutputLines(large, 0), cleanOutput(large))
+    }
+
+    @Test
+    fun aWideLineNeverSplitsASurrogatePair() {
+        val prefix = "x".repeat(1023)
+        assertEquals(listOf(prefix, "🐋tail"), lineChunks(prefix + "🐋tail"))
+        assertEquals(listOf(""), lineChunks(""))
+    }
+
+    @Test
+    fun listItemsAndQuotesIndentEightLevelsThenKeepLiteralSource() = runTest {
+        for (prefix in listOf("> ", "- ")) {
+            for (depth in listOf(8, 9, 250, 3000)) {
+                val body = prefix.repeat(depth) + "**end**"
+                val cache = MarkdownCache()
+                var block = cache.read(source(1).copy(text = body)).single()
+                var count = 0
+                while (block is MarkdownBlock.Indented) {
+                    count++
+                    block = block.body.single()
+                }
+                val text = (block as MarkdownBlock.Prose).text.text
+                if (depth == 8) {
+                    assertEquals(8, count)
+                    assertEquals("end", text)
+                } else {
+                    if (depth == 9) assertEquals(8, count)
+                    assertTrue(count <= 8)
+                    assertEquals(prefix.repeat(depth - count) + "**end**", text)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun onlyAsciiHttpAndHttpsSchemesBecomeLinks() = runTest {
+        val allowed = listOf("http", "HtTp", "https", "HTTPS", "HTTPs")
+        for (scheme in allowed + listOf("http\u017f", "ftp")) {
+            val url = "$scheme://example.org/path"
+            val text = (parseMarkdown("[visit]($url)").single() as MarkdownBlock.Prose).text
+            val addresses = text.getStringAnnotations("address", 0, text.length).map { it.item }
+            assertEquals(
+                url,
+                if (scheme in allowed) listOf(url) else emptyList<String>(),
+                addresses,
+            )
+        }
+        val bare = (parseMarkdown("www.example.org").single() as MarkdownBlock.Prose).text
+        assertTrue(bare.getStringAnnotations("address", 0, bare.length).isEmpty())
+    }
+
+    @Test
+    fun indentedCodeKeepsWhitespaceInsideItsContainer() = runTest {
+        val quote = parseMarkdown(">     x\n>       y").single() as MarkdownBlock.Indented
+        assertEquals(MarkdownBlock.Code(null, "x\n  y"), quote.body.single())
+        val list = parseMarkdown("-     x\n      y").single() as MarkdownBlock.Indented
+        assertEquals(MarkdownBlock.Code(null, "x\ny"), list.body.single())
+    }
+
+    private fun rowsOf(vararg parts: ItemContent) =
+        conversationRows(
+            parts.mapIndexed { i, part -> TimelineItem("i$i", i.toLong(), 1, 1, part, 1) }
+        )
+
+    private val none = ToolOutput(null, false)
+
+    private fun run(tool: Tool, status: ToolStatus = ToolStatus.DONE) =
+        ItemContent.ToolRun(tool, status, null)
+
+    private fun edit(vararg paths: String, lines: List<DiffLine>? = null, omitted: Long = 0) =
+        run(
+            Tool.Edit(
+                paths.map { path ->
+                    val hunks = lines?.let { listOf(Hunk(1, 1, it)) }
+                    FileChange(ChangeKind.MODIFIED, path, null, false, hunks, 0)
+                },
+                omitted,
+            )
+        )
+
+    private val command = run(Tool.Command("a", none, 0))
+    private val read = run(Tool.Read("f", null))
+    private val thought = ItemContent.Thinking("x", false)
+    private val user = ItemContent.User("hello")
+    private val reply = ItemContent.Agent("Agent", null, "text", false)
+
+    private fun line(vararg parts: ItemContent) = stepsLine(rowsOf(*parts).single().steps).name
+
+    @Test
+    fun everyRunOfStepsIsOneLine() {
+        fun keys(vararg parts: ItemContent) = rowsOf(*parts).map { it.key }
+        assertEquals(listOf("steps-i0"), keys(command))
+        assertEquals(
+            listOf("i0", "steps-i1", "i7", "steps-i8", "i9"),
+            keys(
+                user,
+                thought,
+                command,
+                read,
+                read,
+                edit("f"),
+                run(command.tool, ToolStatus.RUNNING),
+                reply,
+                command,
+                user,
+            ),
+        )
+        val failed = run(Tool.Search("q", null, null, none), ToolStatus.FAILED)
+        assertEquals(
+            "Ran 2 commands, read a file, edited 3 files, 1 failed",
+            line(command, read, command, read, edit("f", "g", omitted = 1), failed),
+        )
+        assertEquals("1 step failed", line(failed))
+        assertEquals("Ran a command, 2 failed", line(failed, command, failed))
+        val refused = command.copy(status = ToolStatus.FAILED)
+        assertEquals("Ran 2 commands, 1 failed", line(command, refused))
+        assertEquals("Ran a command, 1 failed", line(refused))
+        val broken = run(Tool.Command("a", none, 1))
+        assertEquals("Ran 2 commands, 1 failed", line(command, broken))
+        val stopped = command.copy(status = ToolStatus.CANCELLED)
+        val steps = stepsLine(rowsOf(command, stopped).single().steps)
+        assertEquals("Ran a command, 1 step stopped", steps.name)
+        assertFalse(steps.problem)
+        assertEquals("Edited a file, ran a command", line(edit("f"), command, edit("f")))
+        assertEquals("Ran a command", line(command, run(read.tool, ToolStatus.RUNNING)))
+        assertEquals("Thought", line(thought))
+        val helper = run(Tool.Other("Agent", null, null, none))
+        assertEquals("Used Agent 2 times", line(helper, helper))
+        assertEquals(
+            "Used 2 other tools",
+            line(helper, run(Tool.Other("Plan", null, null, none))),
+        )
+    }
+
+    private fun asks(
+        subject: ApprovalSubject,
+        outcome: RequestOutcome = RequestOutcome.OPEN,
+    ) =
+        ItemContent.Request(
+            "r",
+            RequestDetails.Approval("Run a tool", null, subject, emptyList()),
+            outcome,
+            null,
+            null,
+            null,
+        )
+
+    @Test
+    fun aStepThatWaitsSaysWhatTheAgentWants() {
+        fun words(vararg parts: ItemContent) =
+            rowsOf(*parts).first().let { stepsLine(it.steps, it.waiting).name }
+        val waits = run(command.tool, ToolStatus.RUNNING)
+        val other = run(Tool.Command("b", none, null), ToolStatus.RUNNING)
+        val request = asks(ApprovalSubject.Command("a"))
+        assertEquals("Wants to run a", words(waits, request))
+        assertEquals("Read a file, wants to run a", words(read, waits, other, request))
+        assertEquals("Running b and 1 more", words(waits, other))
+        assertEquals("Running b", words(other, asks(edit("f").tool as Tool.Edit)))
+        assertEquals(
+            "Wants to edit f",
+            words(edit("f").copy(status = ToolStatus.RUNNING), asks(edit("f").tool as Tool.Edit)),
+        )
+        assertEquals(
+            "Running a",
+            words(waits, asks(ApprovalSubject.Command("a"), RequestOutcome.CANCELLED)),
+        )
+        val row = rowsOf(waits, other, request).first()
+        assertEquals(setOf("i0"), row.waiting)
+        val sheet = waits.line(waits = true)
+        assertEquals("Wants to run a, waiting for you", sheet.name)
+    }
+
+    @Test
+    fun aDeniedStepIsNotToldAsDone() {
+        val declined = run(command.tool, ToolStatus.DECLINED)
+        assertEquals("1 step declined", line(declined))
+        assertEquals(
+            "Read a file, 2 steps declined, 1 step stopped",
+            line(read, declined, declined, run(command.tool, ToolStatus.CANCELLED)),
+        )
+    }
+
+    @Test
+    fun aRunKeepsItsKeyWhenOlderStepsJoinIt() {
+        val step = run(Tool.Read("f", null))
+        val items = List(6) { TimelineItem("i$it", it.toLong(), 1, 1, step, 1) }
+        val before = conversationRows(items.drop(2)).single().key
+        assertEquals("steps-i2", before)
+        assertEquals(before, conversationRows(items, setOf(before)).single().key)
+    }
+
+    @Test
+    fun aTurnThatChangedFilesEndsWithTheirNumberAfterItsLastAnswer() {
+        fun keys(vararg parts: ItemContent) = rowsOf(*parts).withChanges().map { it.key }
+        assertEquals(
+            listOf("i0", "steps-i1", "i2", "changes-i1", "i3", "steps-i4", "i5"),
+            keys(user, edit("f"), reply, user, command, reply),
+        )
+        assertEquals(
+            listOf("i0", "i1", "steps-i2", "changes-i2"),
+            keys(user, reply, edit("f")),
+        )
+        assertEquals(
+            listOf("i0", "steps-i1", "i2", "changes-i1", "i3", "i4"),
+            keys(user, edit("f"), reply, ItemContent.Notice("Ended", startsTurn = true), reply),
+        )
+        val refused = ItemContent.ToolRun(edit("f").tool, ToolStatus.DECLINED, null)
+        assertEquals(listOf("steps-i0", "i1"), keys(refused, reply))
+        val lines =
+            listOf(
+                DiffLine(LineKind.ADDED, "a"),
+                DiffLine(LineKind.ADDED, "b"),
+                DiffLine(LineKind.REMOVED, "c"),
+                DiffLine(LineKind.CONTEXT, "d"),
+            )
+        fun changed(vararg parts: ItemContent) =
+            changedFiles(rowsOf(*parts).withChanges().last().steps)
+        val twice = changed(edit("f", lines = lines), edit("f", "g", lines = lines))
+        assertEquals("2 files changed", twice.title)
+        assertEquals(LineCounts(6, 3), twice.lines)
+        val cut = changed(edit("f", lines = lines, omitted = 1), edit("g"))
+        assertEquals("3 files changed", cut.title)
+        assertNull(cut.lines)
+    }
+
+    @Test
+    fun aDateStandsBetweenTwoDaysAndAboveAnOldBeginning() {
+        val zone = java.time.ZoneOffset.UTC
+        val day = 86_400_000L
+        val rows =
+            conversationRows(
+                listOf(0L, 1L, day, day + 1, 3 * day).mapIndexed { i, time ->
+                    TimelineItem("i$i", i.toLong(), 1, time, user, 1)
+                }
+            )
+        fun keys(start: Boolean, today: Long) =
+            rows.withDays(start, zone, java.time.LocalDate.ofEpochDay(today)).map { it.key }
+        val between = listOf("i0", "i1", "day-1970-01-02", "i2", "i3", "day-1970-01-04", "i4")
+        assertEquals(between, keys(start = false, today = 3))
+        assertEquals(between, keys(start = true, today = 0))
+        assertEquals(listOf("day-1970-01-01") + between, keys(start = true, today = 3))
+    }
+
+    @Test
+    fun theLastLineTakesOverWhatRunsAndAPanelWhatIsAsked() {
+        val running = run(command.tool, ToolStatus.RUNNING)
+        val asked =
+            ItemContent.Request(
+                "r",
+                RequestDetails.Trust("/f", null),
+                RequestOutcome.OPEN,
+                null,
+                null,
+                null,
+            )
+        fun keys(connected: Boolean, works: Boolean, vararg parts: ItemContent) =
+            rowsOf(*parts).withChanges().shown(connected, works).map { it.key }
+        assertEquals(listOf("i0"), keys(true, true, user, running))
+        assertEquals(listOf("i0", "steps-i1"), keys(true, false, user, running))
+        assertEquals(listOf("i0", "steps-i1"), keys(true, true, user, command, running))
+        assertEquals(listOf("steps-i0", "i1"), keys(true, false, edit("f"), reply).dropLast(1))
+        assertEquals(listOf("i0"), keys(true, false, user, asked))
+        assertEquals(listOf("i0", "i1"), keys(false, false, user, asked))
+    }
+
+    @Test
+    fun theLastLineSaysWhatTheAgentDoesSinceItWasAsked() {
+        fun now(vararg parts: ItemContent) =
+            working(
+                parts.mapIndexed { i, part -> TimelineItem("i$i", i.toLong(), 1, i * 10L, part, 1) }
+            )
+        val running = run(command.tool, ToolStatus.RUNNING)
+        assertNull(now())
+        assertEquals("Running a", now(user, running)?.words)
+        assertEquals("Running a", now(user, running, command)?.words)
+        assertEquals("Thinking", now(user, ItemContent.Thinking("", true))?.words)
+        assertEquals("Writing", now(user, reply.copy(streaming = true))?.words)
+        assertEquals("Working", now(user, command)?.words)
+        assertEquals("Working", now(user, running, asks(ApprovalSubject.Command("a")))?.words)
+        assertEquals(20L, now(user, reply, user, command, running)?.since)
+        assertEquals(10L, now(user, running)?.stepSince)
+        assertEquals(17L, now(user, running.copy(waited = 7))?.stepSince)
+        assertNull(now(user, ItemContent.Thinking("", true))?.stepSince)
+        assertNull(now(user, command)?.stepSince)
+        val began = ItemContent.Notice("Ended", startsTurn = true)
+        assertEquals(20L, now(user, reply, began, command, running)?.since)
+        assertEquals("0s", elapsed(-5))
+        assertEquals("59s", elapsed(59_999))
+        assertEquals("3m 05s", elapsed(185_000))
+        assertEquals("2h 01m", elapsed(7_260_000))
+    }
+}

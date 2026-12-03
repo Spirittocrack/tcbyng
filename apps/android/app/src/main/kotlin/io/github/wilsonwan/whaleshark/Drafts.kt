@@ -1,0 +1,416 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.runtime.*
+import io.github.wilsonwan.whaleshark.protocol.*
+import java.io.IOException
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+
+/**
+ * With a [request], the words are what to do instead of it or about a proof, and are never kept on
+ * the phone.
+ */
+internal data class DraftKey(val machine: String, val session: String?, val request: String? = null)
+
+internal class Draft(
+    val text: String = "",
+    val attempted: Int? = null,
+    attachments: List<Attachment> = emptyList(),
+    val chips: List<UploadChip> = attachments.map(::UploadChip),
+    val excerpts: List<Excerpt> = emptyList(),
+) {
+    val attachments
+        get() = chips.mapNotNull { it.ready }
+
+    fun withChips(next: List<UploadChip>) =
+        Draft(text, attempted, chips = next, excerpts = excerpts)
+
+    fun withExcerpts(next: List<Excerpt>) =
+        Draft(text, attempted, chips = chips, excerpts = next.distinct())
+
+    /** What goes to the agent. */
+    val message
+        get() = excerpts.with(text)
+
+    /** Whether the excerpts leave no room for the [text]. */
+    val overfull
+        get() =
+            excerpts.isNotEmpty() &&
+                message.let { it.codePointCount(0, it.length) } > ProtocolLimits.MAX_MESSAGE_LENGTH
+
+    fun edit(value: String, limit: Int): Draft {
+        val count = value.codePointCount(0, value.length)
+        return if (count > limit) Draft(text, count, chips = chips, excerpts = excerpts)
+        else Draft(value, chips = chips, excerpts = excerpts)
+    }
+
+    fun warning(subject: String, limit: Int) = attempted?.let {
+        String.format(
+            Locale.US,
+            "%s are limited to %,d characters. You entered %,d.",
+            subject,
+            limit,
+            it,
+        )
+    }
+
+    val empty
+        get() = text.isEmpty() && attempted == null && chips.isEmpty() && excerpts.isEmpty()
+
+    val sendable
+        get() =
+            attempted == null &&
+                !overfull &&
+                chips.all { it.ready != null || it.gone } &&
+                validMessage(text, attachments.isNotEmpty()) &&
+                validAttachments(attachments)
+
+    fun attachmentProblem(agent: Agent?): String? =
+        when {
+            chips.any { it.state is ChipState.Waiting || it.state is ChipState.Uploading } ->
+                "Waiting for uploads"
+            chips.any { it.state is ChipState.Failed } -> "Remove the attachments that failed"
+            !validAttachments(attachments) ->
+                "Check attachment sizes, duplicates and the 10 attachment limit."
+            chips.any { !it.gone && !agent.takes(it.kind) } -> INCOMPATIBLE
+            else -> null
+        }
+
+    operator fun plus(other: Draft) =
+        Draft(
+            listOf(text.trimEnd(), other.text).filter { it.isNotEmpty() }.joinToString("\n\n"),
+            chips = chips + other.chips,
+            excerpts = (excerpts + other.excerpts).distinct(),
+        )
+
+    fun saved() = SavedText(text, chips.mapNotNull { it.saved }, excerpts)
+}
+
+/** An earlier message that the box changes: one that was [sent], or one that waits in the queue. */
+private data class Edited(val id: String, val sent: Boolean)
+
+/** The words and files of a sent message, to send them again. */
+internal fun ItemContent.User.asDraft() =
+    Draft(text, chips = attachments.map { UploadChip(it, again = true) })
+
+/** What the person wrote and has not sent, on every connection. [files] keeps it on the phone. */
+internal class Drafts(
+    private val files: DraftFiles? = null,
+    val automations: AutomationForms = AutomationForms(),
+    val outbox: Outbox = Outbox(),
+) {
+    val answers = HalfAnswers()
+    val work = HalfWork()
+    val forge = io.github.wilsonwan.whaleshark.forge.ForgeWork()
+    private var entries by mutableStateOf<Map<DraftKey, Draft>>(emptyMap())
+    val warnings = mutableStateMapOf<DraftKey, String>()
+    val notes = mutableStateMapOf<DraftKey, String>()
+    private val empty = Draft()
+    private var origins by mutableStateOf<Map<DraftKey, Origin>>(emptyMap())
+    private var edits by mutableStateOf<Map<DraftKey, Edited>>(emptyMap())
+
+    /** What stood in the box when the person began to change an earlier message there. */
+    private var asides by mutableStateOf<Map<DraftKey, Draft>>(emptyMap())
+    private val restored = mutableSetOf<DraftKey>()
+    private var written = emptyMap<DraftKey, SavedDraft>()
+
+    /** Whether a message for a new session is being written, on any connection. */
+    val writesNew
+        get() = entries.any { (key, draft) -> key.session == null && !draft.empty }
+
+    fun origin(key: DraftKey) = origins[key]
+
+    /** Whether [key] has what the phone kept, which no one has looked at since the app started. */
+    fun restored(key: DraftKey) = key in restored
+
+    fun settle(key: DraftKey) {
+        restored -= key
+    }
+
+    fun belongsTo(key: DraftKey, origin: Origin) {
+        if (origins[key] != origin) origins += key to origin
+    }
+
+    /** The queued message that the draft of [key] changes, or null when it is a new message. */
+    fun edits(key: DraftKey) = edits[key]?.takeIf { !it.sent }?.id
+
+    /** The sent message whose place the draft of [key] takes, or null. */
+    fun replaces(key: DraftKey) = edits[key]?.takeIf { it.sent }?.id
+
+    /**
+     * Whether an earlier message can take the place of the draft of [key], which is kept meanwhile.
+     */
+    fun canEdit(key: DraftKey) = key !in edits && !protected(key)
+
+    fun beginEdit(key: DraftKey, id: String, draft: Draft, sent: Boolean = false): Boolean {
+        val aside = this[key]
+        entries -= key
+        this[key] = draft
+        if (this[key] !== draft) {
+            entries += key to aside
+            return false
+        }
+        if (!aside.empty) asides += key to aside
+        edits += key to Edited(id, sent)
+        return true
+    }
+
+    /** Brings back what stood in the box before the edit, after what is there now. */
+    fun endEdit(key: DraftKey) {
+        edits -= key
+        val aside = asides[key] ?: return
+        asides -= key
+        this[key] = this[key] + aside
+    }
+
+    /** Ends the change of an earlier message, and forgets the changed words. */
+    fun dropEdit(key: DraftKey) {
+        this[key] = Draft()
+        endEdit(key)
+    }
+
+    /** Adds [draft] to what the person writes, and not to an earlier message they change. */
+    fun giveBack(key: DraftKey, draft: Draft) {
+        if (key in edits) asides += key to (asides[key] ?: empty) + draft
+        else this[key] = this[key] + draft
+    }
+
+    /** Takes out again what [giveBack] added, unless the person changed its words. */
+    fun takeBack(key: DraftKey, draft: Draft) {
+        val now = this[key]
+        val end = "\n\n${draft.text}"
+        val rest =
+            when {
+                draft.text.isEmpty() -> now.text
+                now.text == draft.text -> ""
+                now.text.endsWith(end) -> now.text.removeSuffix(end)
+                else -> return
+            }
+        this[key] = Draft(rest, chips = now.chips - draft.chips.toSet(), excerpts = now.excerpts)
+    }
+
+    suspend fun load() {
+        val kept = withContext(Dispatchers.IO) { files?.read() }.orEmpty()
+        written = kept.associateBy { it.key }
+        val back = kept.filter { it.key !in entries }
+        entries =
+            back
+                .filterNot { it.empty }
+                .associate { saved ->
+                    val chips =
+                        if (saved.edits == null) saved.files.map(::UploadChip)
+                        else saved.files.map { UploadChip(it.attachment) }
+                    saved.key to Draft(saved.text, chips = chips, excerpts = saved.excerpts)
+                } + entries
+        edits =
+            back
+                .mapNotNull { saved ->
+                    val edited =
+                        saved.edits?.let { Edited(it, sent = false) }
+                            ?: saved.replaces?.let { Edited(it, sent = true) }
+                    edited?.let { saved.key to it }
+                }
+                .toMap() + edits
+        asides =
+            back.mapNotNull { saved -> saved.aside?.let { saved.key to it.draft() } }.toMap() +
+                asides
+        origins =
+            back.mapNotNull { it.origin?.let { origin -> it.key to origin } }.toMap() + origins
+        restored += back.map { it.key }
+        for (draft in back) if (draft.hidden) warnings[draft.key] = HIDDEN_IN_DRAFT
+    }
+
+    /** Saves each change from here on, shortly after it was made. Call it after [load]. */
+    suspend fun keep() {
+        val files = files ?: return
+        snapshotFlow(::toSave).conflate().collect { next ->
+            withContext(Dispatchers.IO) { save(files, next) }
+            delay(SAVE_PAUSE)
+        }
+    }
+
+    private fun toSave() =
+        (entries.keys + asides.keys)
+            .filter { it.request == null }
+            .associateWith { key ->
+                val (text, files, excerpts) = this[key].saved()
+                SavedDraft(
+                    key,
+                    text,
+                    origins[key],
+                    files,
+                    edits = edits(key),
+                    excerpts = excerpts,
+                    aside = asides[key]?.saved(),
+                    replaces = replaces(key),
+                )
+            }
+            .filterValues { !it.empty || it.aside != null }
+
+    private fun save(files: DraftFiles, next: Map<DraftKey, SavedDraft>) {
+        for (key in written.keys - next.keys) files.delete(key)
+        written = written.filterKeys { it in next }
+        for ((key, draft) in next) {
+            if (written[key]?.copy(hidden = false) == draft) continue
+            try {
+                files.write(draft)
+                written += key to draft
+            } catch (_: IOException) {}
+        }
+    }
+
+    /** The connection of the new session written last, or null. */
+    fun newestStart() = entries.keys.lastOrNull { it.session == null }?.machine
+
+    /**
+     * Waits until nothing else fills the box, and says [why] above it, as a warning or a note. A
+     * draft that [replaces] a sent message goes on doing so when it can.
+     */
+    suspend fun giveBack(
+        key: DraftKey,
+        draft: Draft,
+        why: String,
+        failed: Boolean = true,
+        replaces: String? = null,
+    ) {
+        snapshotFlow { reserved(key) }.first { !it }
+        if (replaces == null || !canEdit(key) || !beginEdit(key, replaces, draft, sent = true))
+            giveBack(key, draft)
+        (if (failed) warnings else notes)[key] = why
+    }
+
+    /**
+     * Drops the drafts of deleted sessions. A session goes only with its project, so one that is
+     * unlisted while its project is listed is an archived one.
+     */
+    fun dropDeleted(machine: String, directory: DirectorySnapshot) {
+        if (directory.cursor == null) return
+        for (key in entries.keys + asides.keys) {
+            val session = key.session ?: continue
+            val project = origins[key]?.project ?: continue
+            if (key.machine != machine || protected(key) || directory.session(session) != null)
+                continue
+            if (EntityKey("project", project) !in directory.entities) {
+                dropAside(key)
+                this[key] = Draft()
+                endEdit(key)
+            }
+        }
+    }
+
+    private fun dropAside(key: DraftKey) {
+        asides[key]?.chips?.forEach(UploadChip::discard)
+        asides -= key
+    }
+
+    private val newEdits = mutableMapOf<String, Long>()
+
+    fun editVersion(key: DraftKey) = newEdits[key.machine] ?: 0L
+
+    fun protected(key: DraftKey) = reserved(key) || sending(key) || starts.any { it.protects(key) }
+
+    private val starts = mutableStateListOf<Start>()
+    private var reserved by mutableStateOf(emptySet<DraftKey>())
+    private var sending by mutableStateOf(emptySet<DraftKey>())
+
+    fun reserved(key: DraftKey) = key in reserved
+
+    fun sending(key: DraftKey) = key in sending
+
+    fun beginSend(key: DraftKey) {
+        sending += key
+    }
+
+    fun finishSend(key: DraftKey) {
+        sending -= key
+    }
+
+    fun canReserve(key: DraftKey) =
+        key !in entries &&
+            !reserved(key) &&
+            !sending(key) &&
+            entries.size + reserved.size < MOST_DRAFTS &&
+            starts.none { it.protects(key) }
+
+    fun reserve(key: DraftKey): Boolean {
+        if (!canReserve(key)) return false
+        reserved += key
+        return true
+    }
+
+    fun release(key: DraftKey, recovery: Draft?) {
+        reserved -= key
+        if (recovery != null) this[key] = recovery
+    }
+
+    inner class Start(private val source: DraftKey) : AutoCloseable {
+        @Volatile private var destination: DraftKey? = null
+
+        init {
+            starts.add(this)
+        }
+
+        fun created(id: String) {
+            destination = DraftKey(source.machine, id)
+        }
+
+        fun protects(key: DraftKey) = key == source || key == destination
+
+        override fun close() {
+            starts.remove(this)
+        }
+    }
+
+    operator fun get(key: DraftKey) = entries[key] ?: empty
+
+    fun removeMachine(id: String) {
+        answers.removeMachine(id)
+        work.removeMachine(id)
+        automations.removeMachine(id)
+        outbox.removeMachine(id)
+        asides.keys.filter { it.machine == id }.forEach(::dropAside)
+        entries
+            .filterKeys { it.machine == id }
+            .values
+            .forEach { it.chips.forEach(UploadChip::discard) }
+        entries = entries.filterKeys { it.machine != id }
+        origins = origins.filterKeys { it.machine != id }
+        edits = edits.filterKeys { it.machine != id }
+        restored.removeAll { it.machine == id }
+        warnings.keys.removeAll { it.machine == id }
+        notes.keys.removeAll { it.machine == id }
+        newEdits.remove(id)
+    }
+
+    operator fun set(key: DraftKey, draft: Draft) {
+        if (reserved(key)) return
+        val next = entries - key
+        val updated =
+            when {
+                draft.empty -> next
+                next.size + reserved.size >= MOST_DRAFTS -> {
+                    val oldest =
+                        next.keys.firstOrNull { candidate ->
+                            !sending(candidate) && starts.none { it.protects(candidate) }
+                        } ?: return
+                    next.getValue(oldest).chips.forEach(UploadChip::discard)
+                    next - oldest + (key to draft)
+                }
+                else -> next + (key to draft)
+            }
+        if (draft.empty && warnings[key] == HIDDEN_IN_DRAFT) warnings.remove(key)
+        if (draft.text != this[key].text) notes.remove(key)
+        this[key].chips.filterNot { it in draft.chips }.forEach(UploadChip::discard)
+        if (key.session == null) newEdits[key.machine] = editVersion(key) + 1
+        entries = updated
+    }
+}
+
+internal const val MOST_DRAFTS = 100
+private const val SAVE_PAUSE = 300L
+internal const val HIDDEN_IN_DRAFT =
+    "A key in this message was not kept. Add it again before you send it."

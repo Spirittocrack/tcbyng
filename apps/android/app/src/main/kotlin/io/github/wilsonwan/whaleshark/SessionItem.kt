@@ -1,0 +1,456 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalAccessibilityManager
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.github.wilsonwan.whaleshark.connection.MachineState
+import io.github.wilsonwan.whaleshark.hub.SessionAt
+import io.github.wilsonwan.whaleshark.protocol.DirectorySnapshot
+import io.github.wilsonwan.whaleshark.protocol.FoundPlace
+import io.github.wilsonwan.whaleshark.protocol.MachineIcon
+import io.github.wilsonwan.whaleshark.protocol.SessionState
+import io.github.wilsonwan.whaleshark.theme.ColorTokens
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import io.github.wilsonwan.whaleshark.theme.LocalWhalesharkColors
+import io.github.wilsonwan.whaleshark.theme.rowCorner
+import kotlinx.coroutines.delay
+
+internal const val STALE_ALPHA = 0.6f
+
+/** A connection as the lists of sessions show it. */
+internal data class HomeSource(
+    val id: String,
+    val name: String,
+    val icon: MachineIcon,
+    val state: MachineState?,
+    val directory: DirectorySnapshot,
+    val sessions: MachineSessions? = null,
+    val trouble: Trouble? = null,
+    /** Whether the server is put on the computer now, which the page says by itself. */
+    val installs: Boolean = false,
+    /** The id of the server for life, once it is known. */
+    val computer: String? = null,
+) {
+    val connected
+        get() = state as? MachineState.Connected
+
+    /** Whether the sessions are those of the last time, because the server sent none yet. */
+    val last
+        get() = directory.cursor == null && directory.entities.isNotEmpty()
+
+    val away
+        get() = trouble != null && (connected == null || last)
+}
+
+private val indent = 24.dp
+
+/** The still mark of work under way, in place of a spinner. */
+@Composable
+internal fun RunningMark(modifier: Modifier = Modifier, size: Dp = 18.dp) =
+    Icon(
+        LineIcons.circlePlay,
+        contentDescription = null,
+        modifier.size(size),
+        tint = LocalWhalesharkColors.current[ColorTokens.statusWorking],
+    )
+
+@Composable
+internal fun SessionItem(
+    row: SessionRow,
+    source: HomeSource,
+    now: Long,
+    selected: Boolean,
+    showConnection: Boolean,
+    openPlace: (SessionRow, SessionView) -> Unit,
+    found: FoundPlace? = null,
+    swipes: Swipes? = null,
+    showProject: Boolean = true,
+    /** The title of the session of another computer that the row stands below. */
+    starter: String? = null,
+    open: (String) -> Unit,
+) {
+    val machine = source.sessions
+    val connection = source.connected.takeUnless { source.last }
+    val epoch = source.directory.cursor?.epoch
+    val away = source.away
+    val stale = source.last || away
+    val colors = MaterialTheme.colorScheme
+    val section = row.session.section(now)
+    val agent = row.agentName(machine?.agents)
+    val background by
+        animateColorAsState(
+            if (selected) colors.surfaceBright else colors.surfaceBright.copy(alpha = 0f),
+            tween(150),
+        )
+    var step by remember(machine, epoch, section, connection) { mutableStateOf<MenuStep?>(null) }
+    var start by remember { mutableStateOf(MenuStep.MAIN) }
+    val busy = machine?.rowActions?.busy(row.id) == true
+    val target = {
+        if (machine != null && connection != null && epoch != null)
+            RowTarget(machine, connection, epoch, row, section)
+        else null
+    }
+    val sides =
+        remember(row.session, row.run, section) {
+            swipeSides(row.choices(section), row.session.running)
+        }
+    fun act(action: RowAction, finished: (Boolean) -> Unit) {
+        val on = target()
+        if (action == RowAction.SNOOZE) {
+            start = MenuStep.SNOOZE
+            step = start
+        } else if (on == null) finished(false)
+        else on.machine.rowActions.choose(on, action, finished = finished)
+    }
+    val item: @Composable ((() -> Unit) -> Unit) -> Unit = { openedOr ->
+        Surface(
+            Modifier.padding(start = if (starter == null) 8.dp else 8.dp + indent, end = 8.dp),
+            RoundedCornerShape(rowCorner),
+            background,
+            colors.onSurface,
+        ) {
+            val watch =
+                if (machine == null) row.session.pullRequest?.watch
+                else machine.watching.rowWatch(row)
+            val focus = remember { FocusRequester() }
+            var opened by remember { mutableStateOf(false) }
+            fun more() {
+                if (!busy) {
+                    opened = true
+                    start = MenuStep.MAIN
+                    step = start
+                }
+            }
+            LaunchedEffect(step == null) {
+                if (step == null && opened) {
+                    focus.requestFocus()
+                    opened = false
+                }
+            }
+            val watched = isWatched(SessionAt(source.id, row.id))
+            val label = buildString {
+                append(row.label(agent, watch?.state, showProject))
+                if (showConnection && !away) append(", on ${source.name}")
+                if (starter != null) append(", started by $starter")
+                if (watched) append(", a guest watches now")
+                if (found != null)
+                    append(", ${revealHidden(found.line.joinToString("") { it.text }).text}")
+                if (away) append(", ${source.name} is not connected")
+                else if (stale) append(", not up to date")
+            }
+            Row(
+                Modifier.fillMaxWidth()
+                    .heightIn(min = 64.dp)
+                    .testTag(if (found == null) "session-${row.id}" else "inside-${row.id}")
+                    .focusRequester(focus)
+                    .combinedClickable(
+                        onLongClickLabel = "More actions",
+                        onLongClick = ::more,
+                        onClick = { openedOr { open(row.id) } },
+                    )
+                    .semantics { this.selected = selected }
+                    .clearAndSetSemantics {
+                        contentDescription = label
+                        if (!busy)
+                            customActions = buildList {
+                                if (swipes != null && connection != null)
+                                    for (action in listOfNotNull(sides.start) + sides.end) add(
+                                        CustomAccessibilityAction(action.label) {
+                                            act(action) {}
+                                            true
+                                        }
+                                    )
+                                add(
+                                    CustomAccessibilityAction("More actions") {
+                                        more()
+                                        true
+                                    }
+                                )
+                            }
+                    }
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Headline(row, found?.time ?: row.at, now, stale, watched)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Sentence(
+                            row,
+                            listOfNotNull(
+                                row.owner?.label,
+                                source.name.takeIf { showConnection && !away },
+                                row.project.takeIf { showProject },
+                            ),
+                            found,
+                            Modifier.weight(1f),
+                        )
+                        if (away) AwayMark(source.name)
+                    }
+                }
+            }
+            step?.let { shown ->
+                val on = remember { target() }
+                SessionMenu(
+                    row,
+                    section,
+                    source.name,
+                    machine,
+                    on,
+                    { openPlace(row, it) },
+                    shown,
+                    { step = it },
+                    start = start,
+                ) {
+                    step = null
+                }
+            }
+        }
+    }
+    if (swipes == null || connection == null) item { it() }
+    else
+        SwipeRow(
+            swipes,
+            Triple(source.id, row.id, found != null),
+            sides,
+            { action, finished -> act(action, finished) },
+            item,
+        )
+}
+
+@Composable
+private fun Headline(
+    row: SessionRow,
+    at: Long,
+    now: Long,
+    stale: Boolean,
+    watched: Boolean,
+) {
+    val colors = MaterialTheme.colorScheme
+    val calls = row.session.state == SessionState.NEEDS_YOU || row.session.unread
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        if (row.session.pinnedAt != null)
+            Icon(
+                LineIcons.pin,
+                contentDescription = null,
+                Modifier.padding(end = 6.dp).size(14.dp).testTag("row-pin"),
+                tint = colors.onSurfaceVariant,
+            )
+        Text(
+            row.title,
+            Modifier.weight(1f),
+            fontWeight = if (calls) FontWeight.Medium else FontWeight.Normal,
+            maxLines = rowLines(),
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodyLarge,
+        )
+        if (watched) WatchedMark(Modifier.padding(start = 12.dp))
+        row.linked
+            ?.takeUnless { it.issuesOnly }
+            ?.let { PullMark(it, Modifier.padding(start = 12.dp)) }
+        EndMark(
+            row.mark,
+            ago(at, now),
+            still = stale,
+            Modifier.padding(start = 12.dp),
+        )
+    }
+}
+
+/** The pull requests of a session, on its row, with their count when there are several. */
+@Composable
+internal fun PullMark(linked: Linked, modifier: Modifier = Modifier) {
+    val tint = linked.tone.color()
+    Row(modifier, Arrangement.spacedBy(4.dp), Alignment.CenterVertically) {
+        Icon(
+            linked.icon,
+            contentDescription = null,
+            Modifier.size(16.dp).testTag("row-pull"),
+            tint = tint,
+        )
+        if (linked.count > 1)
+            Text(
+                "${linked.count}",
+                Modifier.testTag("row-pulls"),
+                color = tint,
+                style = MaterialTheme.typography.bodySmall,
+            )
+    }
+}
+
+@Composable
+private fun EndMark(mark: RowMark, time: String, still: Boolean, modifier: Modifier) {
+    val colors = LocalWhalesharkColors.current
+    when (mark) {
+        RowMark.TIME ->
+            Text(
+                time,
+                modifier,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        RowMark.NEEDS_YOU -> Dot(colors[ColorTokens.highlightIcon], modifier.testTag("row-needs"))
+        RowMark.NEW -> Dot(colors[ColorTokens.statusWorking], modifier.testTag("row-new"))
+        RowMark.WORKING -> {
+            val working = modifier.testTag("row-working")
+            if (still) return Dot(colors[ColorTokens.statusWorking], working)
+            val pulse = rememberMovement(rowPulse)
+            Dot(
+                colors[ColorTokens.statusWorking],
+                working.graphicsLayer { alpha = pulse.floatValue },
+            )
+        }
+    }
+}
+
+private val rowPulse = pulse(1100, FastOutSlowInEasing)
+
+@Composable
+internal fun Dot(color: Color, modifier: Modifier) {
+    Box(modifier.size(14.dp).padding(2.5.dp).background(color, CircleShape))
+}
+
+@Composable
+private fun Sentence(
+    row: SessionRow,
+    places: List<String>,
+    found: FoundPlace?,
+    modifier: Modifier,
+) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val tokens = LocalWhalesharkColors.current
+    val color =
+        when {
+            row.session.state == SessionState.NEEDS_YOU -> tokens[ColorTokens.statusApprBadgeFg]
+            row.session.state == SessionState.ERROR -> tokens[ColorTokens.statusError]
+            else -> quiet
+        }
+    val highlight =
+        SpanStyle(
+            MaterialTheme.colorScheme.onSurface,
+            background = MaterialTheme.colorScheme.primary.copy(alpha = 0.22f),
+        )
+    val text =
+        remember(row, places, color, found, highlight) {
+            buildAnnotatedString {
+                append(places.joinToString(" · "))
+                if (found != null) {
+                    append(" · ")
+                    for (piece in found.line) if (piece.found)
+                        withStyle(highlight) { append(revealHidden(piece.text)) }
+                    else append(revealHidden(piece.text))
+                } else if (row.sentence != null) {
+                    if (places.isNotEmpty()) append(" · ")
+                    withStyle(SpanStyle(color)) { append(revealHidden(row.sentence)) }
+                }
+            }
+        }
+    if (text.isEmpty()) return
+    Text(
+        text,
+        modifier,
+        color = quiet,
+        inlineContent = marks,
+        maxLines = rowLines(),
+        overflow = TextOverflow.Ellipsis,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+/** The computer of a row while it cannot be reached, so that the row is the last known. */
+@Composable
+private fun AwayMark(name: String) {
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    Row(
+        Modifier.padding(start = 12.dp).widthIn(max = 140.dp).testTag("row-away"),
+        Arrangement.spacedBy(4.dp),
+        Alignment.CenterVertically,
+    ) {
+        Icon(LineIcons.cloudOff, contentDescription = null, Modifier.size(16.dp), tint = quiet)
+        Text(
+            name.oneLine(),
+            color = quiet,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            style = MaterialTheme.typography.bodySmall,
+        )
+    }
+}
+
+@Composable
+internal fun RowFailure(actions: RowActions?) {
+    val message = actions?.failure ?: return
+    Row(Modifier.padding(start = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            message,
+            Modifier.weight(1f)
+                .heightIn(max = 88.dp)
+                .verticalScroll(rememberScrollState())
+                .semantics { liveRegion = LiveRegionMode.Polite },
+            color = MaterialTheme.colorScheme.error,
+        )
+        IconAction(LineIcons.x, "Dismiss", "dismiss-row-failure", onClick = actions::dismissFailure)
+    }
+}
+
+private const val UNDO_MS = 8000L
+
+@Composable
+internal fun UndoLine(machine: MachineSessions) {
+    val actions = machine.rowActions
+    val done = actions.done ?: return
+    val shown =
+        LocalAccessibilityManager.current?.calculateRecommendedTimeoutMillis(
+            UNDO_MS,
+            containsText = true,
+            containsControls = true,
+        ) ?: UNDO_MS
+    LaunchedEffect(done, shown) {
+        delay(shown)
+        actions.dismissDone()
+    }
+    FloatingLine(Modifier.testTag("undo-line")) {
+        SlimLine(
+            done.text,
+            "Undo",
+            "undo",
+            done.action.icon,
+            dismiss = actions::dismissDone,
+            announced = true,
+            enabled = machine.connection != null,
+            above = 0.dp,
+            onClick = actions::undo,
+        )
+    }
+}

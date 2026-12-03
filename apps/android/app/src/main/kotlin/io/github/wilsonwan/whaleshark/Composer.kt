@@ -1,0 +1,371 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import io.github.wilsonwan.whaleshark.connection.MachineState
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.SessionResult
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+
+@Composable
+internal fun MessageLine(
+    message: String,
+    align: TextAlign? = null,
+    color: Color = MaterialTheme.colorScheme.error,
+) {
+    Text(
+        message,
+        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodySmall,
+        color = color,
+        textAlign = align,
+    )
+}
+
+@Composable
+internal fun Composer(
+    controls: ComposerState,
+    session: EntityData.Session,
+    name: String,
+    state: MachineState?,
+    room: Dp,
+    ask: Ask? = null,
+    after: () -> Long = { 0 },
+) {
+    val connection = state as? Connected
+    val draft = controls.draft
+    val hold = session.hold
+    val agents = controls.machine.agents
+    val agent = connection?.let { agents.listed(it) }?.find { it.id == session.agent }
+    val known = agents.cached.find { it.id == session.agent }
+    val problem =
+        if (draft.overfull) "This is too long with the words you added. Remove some of them."
+        else draft.attachmentProblem(agent ?: known.takeIf { connection == null })
+    val reserved = controls.reserved
+    var confirm by remember(controls, hold, connection, session.running) { mutableStateOf(false) }
+    val offline = offline(name, state)?.text
+    val queue = connection?.let { controls.machine.queue.entries(controls, it) }.orEmpty()
+    val warning = draft.warning("Messages", ProtocolLimits.MAX_MESSAGE_LENGTH)
+    val sending = controls.busy(Operation.SEND)
+    val stopping = controls.busy(Operation.STOP)
+    val goesBack = controls.machine.goingBack(controls.id).busy
+    val editing = controls.editing != null
+    val action = if (editing) SendAction.SAVE else controls.nextAction(session, agent)
+    val unwritten = draft.text.isBlank() && !draft.sendable
+    val something =
+        draft.text.isNotBlank() ||
+            draft.chips.isNotEmpty() ||
+            draft.excerpts.isNotEmpty() ||
+            draft.attempted != null
+    val choosing = controls.modelSheet
+    val prediction =
+        controls
+            .prediction(session)
+            ?.takeIf { connection != null }
+            ?.let {
+                Prediction(
+                    it,
+                    { controls.acceptPrediction(it) },
+                    { controls.dismissPrediction(session) },
+                )
+            }
+    val stop = {
+        if (connection != null) {
+            if (hold != null) confirm = true else controls.stop(connection, null)
+        }
+    }
+    val choices =
+        AgentChoices(
+            controls.machine.models,
+            connection,
+            agent ?: known.takeIf { connection == null },
+            session.agent,
+            session.choice,
+            session.mode,
+            busy = controls.busy(Operation.MODEL),
+            modeBusy = controls.busy(Operation.MODE),
+            failure = controls.failure,
+            chooseModel = {
+                if (connection != null) controls.changeModel(connection, session, it)
+            },
+            chooseMode = {
+                if (connection != null) controls.switch(connection, it)
+            },
+            agents = controls.machine.agents.cached,
+            preferences = controls.machine.agentPreferences.current,
+            stars = controls.machine.stars.on(connection),
+            switching =
+                AgentSwitching(
+                    when {
+                        connection == null -> "${controls.machine.name.oneLine()} is not connected."
+                        else ->
+                            session.switchBlock()
+                                ?: when (controls.machine.agents.current(connection)) {
+                                    null -> "Loading agents…"
+                                    is SessionResult.Failure -> "Could not list the agents."
+                                    else -> null
+                                }
+                    },
+                    { session.switchMode(it.offers()) },
+                    controls.busy(Operation.AGENT),
+                ) { next, model ->
+                    if (connection != null)
+                        controls.switchAgent(connection, session.agent, next.id, model)
+                },
+        )
+    val talk = rememberTalk(controls)
+    val speech = connection?.takeIf {
+        "dictation" in it.features && session.archivedAt == null
+    }
+    val talking = controls.conversation != null
+    val listening = controls.dictating && !talking
+    fun send(chosen: SendAction) {
+        if (controls.dictating)
+            return controls.machine.dictation.finishAndSend(controls) {
+                controls.sendWritten(chosen, after)
+            }
+        val written = controls.draft
+        controls.showSent(written, chosen, after())
+        controls.send(connection, written, session.agent, chosen)
+    }
+    fun sendEnd(action: SendAction) =
+        EndAction(
+            EndLook.SEND,
+            action.label,
+            "send",
+            disabled =
+                when {
+                    editing && !controls.held.changes && offline != null -> offline
+                    reserved -> "Updating the queued message."
+                    sending -> "Saving the message."
+                    controls.sendsWhenWritten -> "Writing the last words, then sending."
+                    warning != null -> warning
+                    problem != null -> problem
+                    !listening && !draft.sendable -> "Enter a message."
+                    else -> null
+                },
+            effect = "end dictation and send".takeIf { listening },
+            working = sending || controls.sendsWhenWritten,
+            alternatives =
+                buildList {
+                    if (action == SendAction.STEER) {
+                        add(
+                            Alternative(
+                                SendAction.STEER.label,
+                                "The agent reads it while it works",
+                                LineIcons.arrowUp,
+                            ) {
+                                send(SendAction.STEER)
+                            }
+                        )
+                        add(
+                            Alternative(
+                                SendAction.INSTEAD.label,
+                                "Waits for the answer to finish",
+                                LineIcons.clock,
+                            ) {
+                                send(SendAction.INSTEAD)
+                            }
+                        )
+                    }
+                    if (session.running && !stopping)
+                        add(
+                            Alternative(
+                                "Stop the agent",
+                                "What you wrote stays here",
+                                LineIcons.square,
+                                stop,
+                            )
+                        )
+                },
+        ) {
+            send(action)
+        }
+    val end =
+        when {
+            talking && controls.dictating -> null
+            session.running && (action == null || !draft.sendable && !listening) ->
+                EndAction(
+                    EndLook.STOP,
+                    "Stop",
+                    "stop",
+                    disabled = offline ?: "Stopping the agent.".takeIf { stopping },
+                    act = stop,
+                )
+            action == null || talking && !something -> null
+            something || listening || editing || speech == null -> sendEnd(action)
+            else ->
+                EndAction(
+                    EndLook.VOICE,
+                    "Voice conversation",
+                    "talk",
+                    disabled =
+                        when {
+                            reserved -> "Updating the queued message."
+                            controls.machine.dictation.busy -> "Another dictation is running."
+                            else -> null
+                        },
+                    act = talk,
+                )
+        }
+    var alone by remember(controls) { mutableStateOf(false) }
+    val collapsed = ask?.request?.collapsed ?: alone
+    fun collapse(value: Boolean) {
+        if (ask?.request == null) alone = value else ask.request.collapsed = value
+    }
+    val asking = ask != null && !collapsed
+    val focus = remember { FocusRequester() }
+    MakeWay(controls, asking, focus)
+    if (controls.wantsFocus && !reserved)
+        LaunchedEffect(controls, asking) {
+            if (asking) collapse(true)
+            else {
+                focus.requestFocus()
+                controls.wantsFocus = false
+            }
+        }
+    Column(Modifier.fillMaxWidth()) {
+        Notices(room) {
+            DictationNotes(controls)
+            if (sending || stopping || goesBack || controls.busy(Operation.UNQUEUE))
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+            warning?.let { MessageLine(it) }
+            controls.failure?.let { MessageLine(it) }
+            controls.note?.let {
+                MessageLine(it, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (controls.failure != null && controls.tooOldToSwitch) UpdateHere(controls.machine)
+            controls.request
+                ?.takeIf { it.sheet == null && (it.closed || ask == null) }
+                ?.failure
+                ?.let { MessageLine(it) }
+            for (error in controls.input.attachmentErrors) MessageLine(revealHidden(error).text)
+            problem?.let { MessageLine(it) }
+            if (connection != null) AgentFailures(controls.machine, connection, agent)
+        }
+        if (connection != null && !asking)
+            WaitingMessages(controls, session, connection, agent, room)
+        if (!asking) HeldMessages(controls, queue, room)
+        if (connection == null) WaitingForConnection()
+        controls.conversation?.let { ConversationBar(it) }
+        val growth =
+            rememberGrowth(ask?.request to asking, if (asking) PANEL_TIME else COLLAPSE_TIME)
+        Box(Modifier.grows(growth)) {
+            Box(if (asking) Modifier.unplaced() else Modifier) {
+                MessageBox(
+                    controls,
+                    if (session.coordinates) "Message the coordinator" else "Message",
+                    room,
+                    enabled = !reserved,
+                    attachable = known?.files == true || known?.images == true,
+                    unattachable =
+                        "Files can be attached when $name is connected."
+                            .takeIf {
+                                connection == null
+                            },
+                    open = controls.input.focused || choosing.open,
+                    focus = focus,
+                    waiting = ask?.let { { RequestLine(it) { collapse(false) } } },
+                    above =
+                        if (controls.replacing == null) null
+                        else {
+                            { ReplacesLine(!sending, controls::stopEditing) }
+                        },
+                    dictate =
+                        speech?.takeIf { controls.dictating || !session.running || unwritten },
+                    busy = sending || reserved,
+                    prediction = prediction,
+                    middle = {
+                        ModelButton(
+                            choices,
+                            choosing,
+                            Modifier.weight(1f, fill = false),
+                        )
+                    },
+                ) {
+                    end?.let { EndButton(it) }
+                }
+            }
+            if (ask != null && asking)
+                Box(Modifier.graphicsLayer { alpha = 0.3f + 0.7f * growth.share }) {
+                    RequestPanel(ask, panelRoom(room), controls.files) { collapse(true) }
+                }
+        }
+    }
+    if (confirm && hold != null && connection != null)
+        Confirm(
+            "Stop the background work? The hold ends, and when no turn is running the agent's process ends, and with it what the agent started in the background.",
+            "Stop",
+            { confirm = false },
+        ) {
+            confirm = false
+            controls.stop(connection, hold)
+        }
+}
+
+private const val PANEL_TIME = 350
+private const val COLLAPSE_TIME = 200
+private const val PANEL_SHARE = 0.75f
+private val smallestRoom = 320.dp
+
+/** Leaves some of the conversation in sight where there is enough height for both. */
+private fun panelRoom(pane: Dp) = maxOf(pane * PANEL_SHARE, minOf(pane, smallestRoom))
+
+/** Keeps the box and all it is doing, but shows nothing of it. */
+private fun Modifier.unplaced() =
+    clearAndSetSemantics {}
+    .layout { measurable, constraints ->
+        measurable.measure(constraints)
+        layout(0, 0) {}
+    }
+
+/** Takes the keyboard and the microphone from the box for a request, and gives the focus back. */
+@Composable
+private fun MakeWay(controls: ComposerState, asking: Boolean, focus: FocusRequester) {
+    val manager = LocalFocusManager.current
+    var writing by remember(controls) { mutableStateOf(false) }
+    LaunchedEffect(controls, asking) {
+        if (asking) {
+            writing = controls.input.focused
+            if (controls.dictating) controls.machine.dictation.stop(controls)
+            if (writing) manager.clearFocus()
+        } else if (writing) {
+            writing = false
+            focus.requestFocus()
+        }
+    }
+}
+
+@Composable
+internal fun AgentFailures(machine: MachineSessions, connection: Connected, agent: Agent?) {
+    val agents = machine.agents
+    val models = agent?.let { machine.models.current(connection, it.id) }
+    (agents.current(connection) as? SessionResult.Failure)?.let {
+        FailureLine(it.message, "retry-agents") { agents.refresh(connection) }
+    }
+    if (models is SessionResult.Failure)
+        FailureLine(models.displayMessage(), "retry-models") {
+            machine.models.retry(connection, agent.id)
+        }
+}
+
+@Composable
+internal fun FailureLine(message: String, tag: String, retry: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(Modifier.weight(1f)) { MessageLine(message) }
+        Chip("Try again", tag, onClick = retry)
+    }
+}

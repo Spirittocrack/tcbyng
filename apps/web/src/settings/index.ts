@@ -1,0 +1,10 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+export { defaultPermissionMode, keepRecord, newSessionAgent } from "./machine-settings";
+export { DefaultPermissionMode } from "./MachineSetting";
+export { SharedOrOnlyHere } from "./OnlyHere";
+export { chooseScope, type SettingsTarget, useEveryTarget } from "./scope";
+export { SameEverywhereSetting } from "./SameEverywhereSetting";
+export { SwitchSetting } from "./SettingRows";
+export { SettingsGroup, SettingsPageBody, SettingsRow } from "./SettingsGroup";
+export { listNames, type Setting, useSetting } from "./setting";
+export { PixelSetting, ZoomSetting } from "./SizeSettings";

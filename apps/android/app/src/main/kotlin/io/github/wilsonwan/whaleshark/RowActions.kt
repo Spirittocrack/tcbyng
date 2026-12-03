@@ -1,0 +1,231 @@
+package io.github.wilsonwan.whaleshark
+
+import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.vector.ImageVector
+import io.github.wilsonwan.whaleshark.connection.MachineState.Connected
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.SessionResult
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import java.time.*
+import java.time.temporal.TemporalAdjusters
+import kotlinx.coroutines.launch
+
+internal enum class Snooze {
+    HOUR,
+    THREE,
+    TOMORROW,
+    MONDAY;
+
+    fun label(words: TimeWords) =
+        when (this) {
+            HOUR -> "For 1 hour"
+            THREE -> "For 3 hours"
+            TOMORROW -> "Until tomorrow at ${words.clock(MORNING)}"
+            MONDAY -> "Until Monday at ${words.clock(MORNING)}"
+        }
+
+    fun until(now: Instant = Instant.now(), zone: ZoneId = ZoneId.systemDefault()): Long {
+        val date = now.atZone(zone).toLocalDate()
+        return when (this) {
+            HOUR -> now.plusSeconds(3600)
+            THREE -> now.plusSeconds(10800)
+            TOMORROW -> date.plusDays(1).atTime(MORNING).atZone(zone).toInstant()
+            MONDAY ->
+                date
+                    .with(TemporalAdjusters.next(DayOfWeek.MONDAY))
+                    .atTime(MORNING)
+                    .atZone(zone)
+                    .toInstant()
+        }.toEpochMilli()
+    }
+}
+
+private val MORNING = LocalTime.of(9, 0)
+
+internal enum class RowAction(val label: String, val icon: ImageVector) {
+    PIN("Pin", LineIcons.pin),
+    UNPIN("Unpin", LineIcons.pin),
+    KEEP("Keep in the list", LineIcons.messagesSquare),
+    RELEASE("Take out of the list", LineIcons.messagesSquare),
+    RENAME("Rename", LineIcons.pencil),
+    READ("Mark as read", LineIcons.circleCheck),
+    UNREAD("Mark as unread", LineIcons.circleDot),
+    SNOOZE("Snooze", LineIcons.clock),
+    WAKE("Wake now", LineIcons.bell),
+    ARCHIVE("Archive", LineIcons.archive),
+    UNARCHIVE("Unarchive", LineIcons.archive),
+}
+
+/** [keeps] says whether the server can put the session of a run among the person's own. */
+internal fun SessionRow.choices(section: Section, keeps: Boolean = false) = buildList {
+    if ((owner as? MissionOf)?.let { it.part == null && it.session == id } == true) {
+        add(if (session.unread) RowAction.READ else RowAction.UNREAD)
+        return@buildList
+    }
+    if (keeps && run?.session == id) add(if (run.kept) RowAction.RELEASE else RowAction.KEEP)
+    addAll(session.choices(section, own = owner == null))
+}
+
+internal fun EntityData.Session.choices(section: Section, own: Boolean = true) = buildList {
+    if (own && section != Section.SNOOZED && section != Section.ARCHIVED)
+        add(if (pinnedAt == null) RowAction.PIN else RowAction.UNPIN)
+    add(RowAction.RENAME)
+    add(if (unread) RowAction.READ else RowAction.UNREAD)
+    if (own && section == Section.SESSIONS) add(RowAction.SNOOZE)
+    if (section == Section.SNOOZED) add(RowAction.WAKE)
+    if (section == Section.SESSIONS || section == Section.SNOOZED) add(RowAction.ARCHIVE)
+    if (section == Section.ARCHIVED) add(RowAction.UNARCHIVE)
+}
+
+internal class RowTarget(
+    val machine: MachineSessions,
+    val connection: Connected,
+    val epoch: String,
+    val row: SessionRow,
+    val section: Section,
+) {
+    val keeps = KEEP_RUNS in connection.features
+    var used = false
+}
+
+/** What was just done to a session. [inside] says that it was done from the open session. */
+internal class JustDone(
+    val row: SessionRow,
+    val epoch: String,
+    val action: RowAction,
+    val inside: Boolean,
+)
+
+/** What takes this action back, for the actions that offer it. */
+internal val RowAction.undo
+    get() =
+        when (this) {
+            RowAction.PIN -> RowAction.UNPIN
+            RowAction.UNPIN -> RowAction.PIN
+            RowAction.SNOOZE -> RowAction.WAKE
+            RowAction.ARCHIVE -> RowAction.UNARCHIVE
+            else -> null
+        }
+
+internal val JustDone.text
+    get() =
+        when (action) {
+            RowAction.PIN -> "Session pinned"
+            RowAction.UNPIN -> "Session unpinned"
+            RowAction.SNOOZE -> "Session snoozed"
+            else -> "Session archived"
+        }
+
+internal class RowActions(
+    private val machine: MachineSessions,
+    private val now: () -> Long = System::currentTimeMillis,
+) {
+    private val pending = mutableStateMapOf<String, Unit>()
+
+    fun busy(id: String) = id in pending
+
+    var failure by mutableStateOf<String?>(null)
+        private set
+
+    fun dismissFailure() {
+        failure = null
+    }
+
+    var done by mutableStateOf<JustDone?>(null)
+        private set
+
+    fun dismissDone() {
+        done = null
+    }
+
+    fun undo() {
+        val last = done ?: return
+        val back = last.action.undo ?: return
+        val connection = machine.connection ?: return
+        done = null
+        val session = machine.link.directory.snapshot.value.session(last.row.id)?.data
+        val section = (session as? EntityData.Session)?.section(now()) ?: return
+        choose(
+            RowTarget(machine, connection, last.epoch, last.row, section),
+            back,
+            undoing = true,
+        )
+    }
+
+    fun choose(
+        target: RowTarget,
+        action: RowAction,
+        title: String = "",
+        until: Long? = null,
+        inside: Boolean = false,
+        undoing: Boolean = false,
+        finished: (succeeded: Boolean) -> Unit = {},
+    ) {
+        val id = target.row.id
+        fun eligible(): Boolean {
+            if (target.machine !== machine || machine.connection !== target.connection) return false
+            val directory = machine.link.directory.snapshot.value
+            if (directory.cursor?.epoch != target.epoch) return false
+            val row = directory.session(id)?.let(directory::sessionRow) ?: return false
+            val session = row.session
+            val time = now()
+            if (
+                session.section(time) != target.section ||
+                    action !in row.choices(target.section, target.keeps)
+            )
+                return false
+            return when (action) {
+                RowAction.ARCHIVE -> !session.running
+                RowAction.RENAME ->
+                    session.title == target.row.session.title && sessionTitle(title) != null
+                RowAction.SNOOZE ->
+                    until != null &&
+                        until in 0..MAX_SAFE_INTEGER &&
+                        until - time in 1..ProtocolLimits.MAX_SNOOZE_MS
+                else -> true
+            }
+        }
+        if (target.used || busy(id) || !eligible()) {
+            finished(false)
+            return
+        }
+        target.used = true
+        pending[id] = Unit
+        if (action == RowAction.UNREAD) machine.reads.cancelOpening(id)
+        machine.scope.launch {
+            var succeeded = false
+            try {
+                val result =
+                    machine.actions.write(target.connection) {
+                        if (!eligible()) return@write null
+                        when (action) {
+                            RowAction.PIN,
+                            RowAction.UNPIN -> pin(id, action == RowAction.PIN)
+                            RowAction.KEEP,
+                            RowAction.RELEASE -> keep(id, action == RowAction.KEEP)
+                            RowAction.RENAME -> rename(id, title)
+                            RowAction.READ -> markRead(id)
+                            RowAction.UNREAD -> markUnread(id)
+                            RowAction.SNOOZE -> snooze(id, until)
+                            RowAction.ARCHIVE,
+                            RowAction.UNARCHIVE -> archive(id, action == RowAction.ARCHIVE)
+                            RowAction.WAKE -> snooze(id, null)
+                        }
+                    }
+                if (result is SessionResult.Failure) {
+                    val verb = if (action == RowAction.WAKE) "wake" else action.label.lowercase()
+                    failure =
+                        "Could not $verb \"${target.row.isolatedTitle}\". ${result.displayMessage()}"
+                } else if (result is SessionResult.Success) {
+                    succeeded = true
+                    if (action.undo != null && !undoing)
+                        done = JustDone(target.row, target.epoch, action, inside)
+                    else if (done?.row?.id == id) done = null
+                }
+            } finally {
+                pending.remove(id)
+                finished(succeeded)
+            }
+        }
+    }
+}

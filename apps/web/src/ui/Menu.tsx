@@ -1,0 +1,258 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { Menu as BaseMenu } from "@base-ui/react/menu";
+import { Check, ChevronRight } from "lucide-react";
+import { useRef, type ReactElement, type ReactNode } from "react";
+import { cx, disabledLook, inlineIcon } from "./classes";
+import { KeyHint } from "./KeyHint";
+import { noted, noteReturnedFocus } from "./returned-focus";
+
+export interface MenuProps {
+  /** The control that opens the menu. It must spread the props it receives onto its element. */
+  trigger: ReactElement;
+  children: ReactNode;
+  align?: "start" | "center" | "end";
+  /** Makes room for items with a `detail`. */
+  wide?: boolean;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  /** Where focus goes when the menu closes. False leaves it alone. The trigger by default. */
+  finalFocus?: () => HTMLElement | boolean;
+}
+
+const popup = "floating-layer min-w-52 overflow-y-auto rounded-card p-1";
+
+export function Menu({
+  trigger,
+  children,
+  align = "start",
+  wide = false,
+  open,
+  onOpenChange,
+  finalFocus,
+}: MenuProps) {
+  const opener = useRef<HTMLButtonElement>(null);
+  return (
+    <BaseMenu.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) noteReturnedFocus(opener.current);
+        onOpenChange?.(next);
+      }}
+    >
+      <BaseMenu.Trigger ref={opener} render={trigger} />
+      <BaseMenu.Portal>
+        <BaseMenu.Positioner sideOffset={4} align={align} className="z-50 outline-none">
+          <BaseMenu.Popup
+            finalFocus={finalFocus && noted(finalFocus)}
+            className={cx(
+              popup,
+              "max-h-(--available-height)",
+              wide ? "max-w-[min(var(--available-width),--spacing(144))]" : "max-w-80",
+            )}
+          >
+            {children}
+          </BaseMenu.Popup>
+        </BaseMenu.Positioner>
+      </BaseMenu.Portal>
+    </BaseMenu.Root>
+  );
+}
+
+export interface AnchoredMenuProps {
+  open: boolean;
+  /** Called when the menu asks to close: on Escape, a click outside or a chosen item. */
+  onClose: () => void;
+  anchor: Element | { getBoundingClientRect: () => DOMRect } | null;
+  finalFocus: () => HTMLElement | boolean;
+  children: ReactNode;
+}
+
+export function AnchoredMenu({ open, onClose, anchor, finalFocus, children }: AnchoredMenuProps) {
+  return (
+    <BaseMenu.Root
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) onClose();
+      }}
+    >
+      <BaseMenu.Portal>
+        <BaseMenu.Positioner
+          anchor={anchor}
+          side="bottom"
+          align="start"
+          sideOffset={2}
+          collisionAvoidance={{ side: "shift", align: "shift" }}
+          className="z-50 outline-none"
+        >
+          <BaseMenu.Popup
+            finalFocus={noted(finalFocus)}
+            className={cx(popup, "max-h-[calc(100dvh-10px)] max-w-80")}
+          >
+            {children}
+          </BaseMenu.Popup>
+        </BaseMenu.Positioner>
+      </BaseMenu.Portal>
+    </BaseMenu.Root>
+  );
+}
+
+const item = cx(
+  "flex min-h-9 cursor-default items-center gap-2.5 rounded-row px-2.5 text-ui outline-none select-none",
+  "data-highlighted:bg-hover",
+  inlineIcon,
+  disabledLook,
+);
+
+function ItemBody({
+  lead,
+  hint,
+  detail,
+  end,
+  children,
+}: {
+  lead: ReactNode;
+  hint?: string;
+  end?: ReactNode;
+  detail?: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <>
+      <span className="flex size-4 shrink-0 text-muted">{lead}</span>
+      {detail ? (
+        <span className="flex min-w-0 flex-1 flex-col py-1.5">
+          <span className="truncate">{children}</span>
+          <span className="text-small text-muted">{detail}</span>
+        </span>
+      ) : (
+        <span className="min-w-0 flex-1 truncate">{children}</span>
+      )}
+      {end ? <span className="ml-3 shrink-0 text-muted">{end}</span> : null}
+      {hint ? <KeyHint className="ml-3">{hint}</KeyHint> : null}
+    </>
+  );
+}
+
+export interface MenuItemProps extends Omit<BaseMenu.Item.Props, "className" | "children"> {
+  icon?: ReactNode;
+  /** A keyboard shortcut shown at the end of the item. */
+  hint?: string;
+  /** A second line under the label, in smaller, muted text. */
+  detail?: ReactNode;
+  /** A short muted word or figure at the end of the item. */
+  end?: ReactNode;
+  children: ReactNode;
+}
+
+export function MenuItem({ icon, hint, detail, end, children, ...props }: MenuItemProps) {
+  return (
+    <BaseMenu.Item {...props} className={item}>
+      <ItemBody lead={icon} hint={hint} detail={detail} end={end}>
+        {children}
+      </ItemBody>
+    </BaseMenu.Item>
+  );
+}
+
+export interface MenuCheckboxItemProps extends Omit<
+  BaseMenu.CheckboxItem.Props,
+  "className" | "children"
+> {
+  hint?: string;
+  children: ReactNode;
+}
+
+export function MenuCheckboxItem({ hint, children, ...props }: MenuCheckboxItemProps) {
+  return (
+    <BaseMenu.CheckboxItem {...props} className={item}>
+      <ItemBody
+        lead={
+          <BaseMenu.CheckboxItemIndicator className="flex text-accent">
+            <Check />
+          </BaseMenu.CheckboxItemIndicator>
+        }
+        hint={hint}
+      >
+        {children}
+      </ItemBody>
+    </BaseMenu.CheckboxItem>
+  );
+}
+
+/** One choice of a few, which stays open so that the effect can be seen. */
+export function MenuChoice<Value extends string>({
+  label,
+  options,
+  value,
+  onChange,
+}: {
+  label: string;
+  options: readonly Value[];
+  value: Value;
+  onChange: (value: Value) => void;
+}) {
+  return (
+    <BaseMenu.RadioGroup
+      aria-label={label}
+      value={value}
+      onValueChange={(next: Value) => onChange(next)}
+    >
+      {options.map((option) => (
+        <BaseMenu.RadioItem key={option} value={option} className={item}>
+          <ItemBody
+            lead={
+              <BaseMenu.RadioItemIndicator className="flex text-accent">
+                <Check />
+              </BaseMenu.RadioItemIndicator>
+            }
+          >
+            {option}
+          </ItemBody>
+        </BaseMenu.RadioItem>
+      ))}
+    </BaseMenu.RadioGroup>
+  );
+}
+
+export function MenuGroup({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <BaseMenu.Group>
+      <BaseMenu.GroupLabel className="px-2.5 pt-2 pb-1 text-small text-muted">
+        {label}
+      </BaseMenu.GroupLabel>
+      {children}
+    </BaseMenu.Group>
+  );
+}
+
+export function MenuSeparator() {
+  return <BaseMenu.Separator className="mx-2.5 my-1 h-px bg-line" />;
+}
+
+export function MenuSubmenu({
+  label,
+  icon,
+  disabled,
+  children,
+}: {
+  label: string;
+  icon?: ReactNode;
+  disabled?: boolean;
+  children: ReactNode;
+}) {
+  return (
+    <BaseMenu.SubmenuRoot>
+      <BaseMenu.SubmenuTrigger disabled={disabled} className={cx(item, "data-popup-open:bg-hover")}>
+        <ItemBody lead={icon}>{label}</ItemBody>
+        <ChevronRight className="text-muted" />
+      </BaseMenu.SubmenuTrigger>
+      <BaseMenu.Portal>
+        <BaseMenu.Positioner sideOffset={4} alignOffset={-4} className="z-50 outline-none">
+          <BaseMenu.Popup className="floating-layer max-w-80 min-w-52 rounded-card p-1">
+            {children}
+          </BaseMenu.Popup>
+        </BaseMenu.Positioner>
+      </BaseMenu.Portal>
+    </BaseMenu.SubmenuRoot>
+  );
+}

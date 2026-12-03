@@ -1,0 +1,25 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+import type { Model } from "../sessions";
+import { Button } from "../ui/Button";
+
+/** Says that the chosen model cannot hear the attached recording, and offers to make it text. */
+export function DeafNotice({
+  model,
+  busy,
+  turn,
+}: {
+  model: Model | undefined;
+  busy: boolean;
+  turn: () => void;
+}) {
+  return (
+    <div role="status" className="box-row flex items-center gap-2">
+      <span className="flex-1 wrap-anywhere">
+        {model ? model.name : "The chosen model"} cannot hear recordings.
+      </span>
+      <Button disabled={busy} onClick={turn}>
+        Turn into text
+      </Button>
+    </div>
+  );
+}

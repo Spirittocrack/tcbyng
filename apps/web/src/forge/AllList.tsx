@@ -1,0 +1,337 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { replaceView, showView } from "../history/history";
+import { useSource, type Project, type Failure } from "../sessions";
+import { Button } from "../ui/Button";
+import { Revealed } from "../ui/Revealed";
+import { filterFor, SharedFilters } from "./Filters";
+import { EmptyForge } from "./EmptyForge";
+import { Empty, ListFrame, readingText } from "./ListParts";
+import { MoreEnded, RowList, useListed, type OnListed } from "./ListRow";
+import {
+  firstRound,
+  forgetLogins,
+  groupRows,
+  inOrder,
+  isAsked,
+  narrowed,
+  useAround,
+  usePeople,
+  withAround,
+  withRead,
+  type Found,
+  type OpenList,
+} from "./groups";
+import {
+  listFor,
+  listView,
+  registerActions,
+  repositoryKey,
+  rowId,
+  type Fields,
+  type ForgeView,
+  type Row,
+  type Tab,
+} from "./navigation";
+import type { ReadItem } from "./reads";
+import { outsideGitHub, Problem } from "./Problem";
+import { defaultFields, showOf } from "./show";
+import { forgetForgeAnswers, readProjectPage, type Page } from "./all-reads";
+import { UpdateAfter } from "../connection";
+
+type Result =
+  | { state: "reading" }
+  | { state: "read"; page: Page; rows: Row[]; pages: number }
+  | { state: "failed"; failure: Failure };
+
+type Results = Record<string, Result>;
+
+const filters: Partial<Record<Tab, Fields>> = {};
+
+export function forgetAllProjectsAnswers() {
+  forgetForgeAnswers();
+  forgetLogins();
+  for (const tab of Object.keys(filters) as Tab[]) delete filters[tab];
+}
+
+export function AllList({
+  view,
+  projects,
+  read,
+  preview,
+  onListed,
+}: {
+  view: ForgeView;
+  projects: Project[];
+  read?: ReadItem;
+  /** The item beside the list that was not opened. */
+  preview?: ForgeView;
+  onListed: OnListed;
+}) {
+  const source = useSource();
+  const { tab } = view;
+  const [fields, setFields] = useState<Fields>(() => filters[tab] ?? defaultFields(tab));
+  const [results, setResults] = useState<Results>({});
+  const [loaded, setLoaded] = useState<Fields>();
+  const [round, setRound] = useState(firstRound);
+  const serial = useRef(0);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const search = useRef<HTMLInputElement>(null);
+  const valid = filterFor(tab, fields);
+  const show = tab === "runs" ? undefined : showOf(fields);
+  const people = usePeople(
+    source,
+    projects,
+    tab,
+    show === "everything" &&
+      (tab === "pullRequests" || Object.values(results).some(({ state }) => state === "read")),
+    round,
+  );
+
+  /** With `quiet` the rows stay until they are read again, and a project of several pages keeps its. */
+  function load(
+    values: Fields,
+    { refresh = false, more, quiet }: { refresh?: boolean; more?: Results; quiet?: Results } = {},
+  ) {
+    clearTimeout(timer.current);
+    const id = ++serial.current;
+    const filter = filterFor(tab, values);
+    if (!filter) return;
+    setLoaded(values);
+    const targets = projects.filter((p) => {
+      const kept = quiet?.[p.id];
+      if (kept?.state === "read" && kept.pages > 1) return false;
+      if (!more) return true;
+      const result = more[p.id];
+      return result?.state === "read" && result.page.next;
+    });
+    if (!quiet)
+      setResults((previous) => {
+        const next: Results = more ? { ...previous } : {};
+        for (const p of targets) next[p.id] = { state: "reading" };
+        return next;
+      });
+    for (const p of targets) {
+      const earlier = more?.[p.id];
+      const cursor = earlier?.state === "read" ? earlier.page.next : null;
+      void readProjectPage(source, p, filter, {
+        cursor,
+        refresh,
+        wanted: () => serial.current === id,
+      }).then((outcome) => {
+        if (serial.current !== id) return;
+        setResults((previous) => ({
+          ...previous,
+          [p.id]: outcome.ok
+            ? {
+                state: "read",
+                page: outcome.value,
+                pages: earlier?.state === "read" ? earlier.pages + 1 : 1,
+                rows: [
+                  ...(earlier?.state === "read" ? earlier.rows : []),
+                  ...(outcome.value.items as Row[]),
+                ],
+              }
+            : { state: "failed", failure: outcome.failure },
+        }));
+      });
+    }
+  }
+
+  function change(next: Fields, delay = false) {
+    filters[tab] = next;
+    setFields(next);
+    clearTimeout(timer.current);
+    if (delay) timer.current = setTimeout(() => load(next), 400);
+    else load(next);
+  }
+  const refresh = () => {
+    setRound({ refresh: true });
+    load(fields, { refresh: true });
+  };
+  const open = view.item !== undefined;
+  const wasOpen = useRef(open);
+  const readAgain = useEffectEvent(() => {
+    setRound({ refresh: false });
+    load(fields, { quiet: results });
+  });
+  useEffect(() => {
+    if (wasOpen.current && !open) readAgain();
+    wasOpen.current = open;
+  }, [open]);
+  useLayoutEffect(() => {
+    if (!read) return;
+    setResults((previous) =>
+      Object.fromEntries(
+        Object.entries(previous).map(([id, result]) => [
+          id,
+          result.state === "read" && repositoryKey(result.page.repository) === read.repository
+            ? { ...result, rows: withRead(result.rows, read) }
+            : result,
+        ]),
+      ),
+    );
+  }, [read]);
+
+  const loadInitial = useEffectEvent(() => load(fields));
+  const stop = useEffectEvent(() => {
+    serial.current++;
+    clearTimeout(timer.current);
+  });
+  const listed = projects.map((p) => p.machine + "/" + p.id).join("\n");
+  useEffect(() => {
+    loadInitial();
+    return stop;
+  }, [listed]);
+  useLayoutEffect(() =>
+    registerActions("list", { refresh, search: tab === "runs" ? undefined : () => search.current }),
+  );
+
+  const seen = new Map<string, Project>();
+  const own: Found[] = [];
+  const lists: OpenList[] = [];
+  const outside: Project[] = [];
+  const accounts = new Map<string, Failure>();
+  const limits = new Map<string, Failure>();
+  const failures: { project: Project; failure: Failure }[] = [];
+  let reading = 0;
+  let more = false;
+  let total = 0;
+  for (const p of projects) {
+    const result = results[p.id];
+    if (!result || result.state === "reading") {
+      reading++;
+      continue;
+    }
+    if (result.state === "failed") {
+      const { code } = result.failure;
+      if (code && outsideGitHub.has(code)) outside.push(p);
+      else if (code === "forge_signed_out" || code === "forge_unavailable") {
+        if (!accounts.has(p.machine)) accounts.set(p.machine, result.failure);
+      } else if (code === "forge_rate_limited") {
+        if (!limits.has(p.machine)) limits.set(p.machine, result.failure);
+      } else failures.push({ project: p, failure: result.failure });
+      continue;
+    }
+    const repository = repositoryKey(result.page.repository);
+    if (seen.has(repository)) continue;
+    seen.set(repository, p);
+    if (result.page.next) more = true;
+    total += result.page.total;
+    lists.push({ project: p, total: result.page.total, more: !!result.page.next });
+    for (const row of result.rows) own.push({ row, project: p, repository });
+  }
+
+  const settled = reading === 0 && Object.keys(results).length > 0;
+  const whole = settled && loaded === fields && show === "everything" && !narrowed(valid);
+  const around = useAround(source, lists, tab, fields.sort, { wanted: whole, round });
+  const rows = whole
+    ? withAround(own, people, around, fields.sort, read)
+    : own.sort(inOrder(fields.sort));
+  const groups = groupRows(
+    rows.map(({ row, project, repository }) => {
+      const item: ForgeView = {
+        ...listView(project, tab),
+        all: view.all,
+        item: rowId(row),
+        repository,
+      };
+      return {
+        key: project.id + "/" + rowId(row),
+        id: rowId(row),
+        row,
+        project,
+        asked: show === "needs-review" || isAsked(people, project.id, row),
+        view: item,
+        open: () => showView(item),
+      };
+    }),
+    { tab, show, people, total: settled ? total : undefined, narrow: narrowed(valid), around },
+  );
+  useListed(
+    onListed,
+    groups,
+    settled &&
+      loaded === fields &&
+      (!whole || around.known) &&
+      (show !== "everything" || people.known),
+  );
+  const keyOf = (item?: ForgeView) => item?.item && item.project + "/" + item.item;
+  const only = seen.size === 1 ? [...seen.values()][0] : undefined;
+  useLayoutEffect(() => {
+    if (view.all === "default" && !open && settled && only && !failures.length && !accounts.size)
+      replaceView(listView(only, tab));
+  });
+
+  return (
+    <ListFrame
+      tab={tab}
+      onTab={(next) => showView(listFor(view, next))}
+      fields={fields}
+      change={change}
+      search={tab === "runs" ? undefined : search}
+      filters={<SharedFilters tab={tab} fields={fields} change={change} />}
+      refresh={{ run: refresh, disabled: !valid }}
+    >
+      {[...accounts].map(([machine, failure]) => (
+        <Problem
+          key={machine}
+          machine={machine}
+          code={failure.code}
+          message={failure.message}
+          retry={refresh}
+        />
+      ))}
+      {[...limits].map(([machine, failure]) => (
+        <p className="px-2.5" key={machine} role="alert">
+          <Revealed controls text={failure.message} />
+        </p>
+      ))}
+      <RowList
+        tab={tab}
+        count={rows.length}
+        chosen={keyOf(view)}
+        previewed={keyOf(preview)}
+        groups={groups}
+        moreOpen={
+          settled &&
+          more &&
+          loaded === fields && (
+            <Button onClick={() => load(fields, { more: results })}>Load more</Button>
+          )
+        }
+        moreEnded={
+          whole && (
+            <MoreEnded tab={tab} groups={groups} show={() => change({ ...fields, state: "all" })} />
+          )
+        }
+      />
+      {reading > 0 && rows.length === 0 && (
+        <p className="px-2.5" role="status">
+          {readingText(tab)}
+        </p>
+      )}
+      {settled && rows.length === 0 && !accounts.size && seen.size > 0 && (
+        <Empty tab={tab} fields={fields} change={change} />
+      )}
+      {failures.map(({ project, failure }) => (
+        <div key={project.id} className="px-2.5 text-small text-muted">
+          <Revealed controls text={project.name + ": " + failure.message} />
+          <UpdateAfter failure={failure} machine={project.machine} updated={refresh} />
+        </div>
+      ))}
+      {projects.length === 0 ? (
+        <EmptyForge />
+      ) : settled && outside.length === projects.length ? (
+        <EmptyForge outside />
+      ) : outside.length > 0 ? (
+        <p className="px-2.5 text-small text-muted">
+          <Revealed
+            controls
+            text={"Not on GitHub, so left out: " + outside.map((p) => p.name).join(", ") + "."}
+          />
+        </p>
+      ) : null}
+    </ListFrame>
+  );
+}

@@ -1,0 +1,47 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { errorCode, type Params, type Result } from "@whaleshark/protocol";
+import type { DesktopServer } from "../desktop/server";
+import { appFailures, failed, ok, type Outcome } from "../sessions";
+import { validPath, validQuery, type FilesSource } from "./source";
+
+export function createFilesServerSource(server: DesktopServer): FilesSource {
+  async function call<
+    M extends "files.list" | "files.read" | "files.find" | "files.search" | "files.locate",
+  >(method: M, params: Params<M>): Promise<Outcome<Result<M>>> {
+    if ("path" in params && params.path !== undefined && !validPath(params.path))
+      return failed("Choose a path inside the working folder.", errorCode.invalidParams);
+    const reply = await server.request(method, params);
+    if (reply.outcome === "result") return ok(reply.result);
+    if (reply.outcome === "failure") return failed(appFailures[reply.reason]);
+    return failed(
+      reply.code === errorCode.unknownMethod
+        ? "The server is too old to show files."
+        : reply.message,
+      reply.code,
+    );
+  }
+
+  const folder = (session: string, path?: string) => ({
+    target: { session },
+    ...(path ? { path } : {}),
+  });
+  return {
+    list: (session, path) => call("files.list", folder(session, path)),
+    read: (session, path, offset, known) =>
+      call("files.read", {
+        target: { session },
+        path,
+        offset,
+        ...(known === undefined ? {} : { known }),
+      }),
+    find: (session, query) => call("files.find", { target: { session }, query }),
+    locate: async (session, names) => {
+      const reply = await call("files.locate", { target: { session }, names });
+      return reply.ok ? ok(reply.value.paths) : reply;
+    },
+    search: async (session, query, options, path) =>
+      validQuery(query)
+        ? call("files.search", { ...folder(session, path), query, ...options })
+        : failed("Invalid search query.", errorCode.invalidParams),
+  };
+}

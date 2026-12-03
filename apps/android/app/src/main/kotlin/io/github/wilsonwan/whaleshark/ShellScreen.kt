@@ -1,0 +1,1989 @@
+package io.github.wilsonwan.whaleshark
+
+import android.Manifest
+import android.os.Build
+import androidx.activity.compose.LocalActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts.RequestPermission
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.retain.RetainedEffect
+import androidx.compose.runtime.retain.retain
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.navigation3.runtime.NavEntry
+import androidx.navigation3.scene.Scene
+import androidx.navigation3.ui.NavDisplay
+import androidx.navigationevent.NavigationEvent
+import io.github.wilsonwan.whaleshark.connection.MachineEntry
+import io.github.wilsonwan.whaleshark.connection.MachineState
+import io.github.wilsonwan.whaleshark.protocol.EntityData
+import io.github.wilsonwan.whaleshark.protocol.EntityKey
+import io.github.wilsonwan.whaleshark.protocol.ForgeTab
+import io.github.wilsonwan.whaleshark.protocol.LinkedKind
+import io.github.wilsonwan.whaleshark.protocol.NoticeAbout
+import io.github.wilsonwan.whaleshark.protocol.NoticeSubject
+import io.github.wilsonwan.whaleshark.theme.LineIcons
+import kotlinx.coroutines.MainScope
+
+@Composable
+internal fun Confirm(message: String, label: String, dismiss: () -> Unit, confirm: () -> Unit) {
+    CoverConversation()
+    AlertDialog(
+        onDismissRequest = dismiss,
+        text = { Text(message, Modifier.verticalScroll(rememberScrollState())) },
+        confirmButton = { Action(label, "confirm", look = Look.FILLED, onClick = confirm) },
+        dismissButton = { Action("Cancel", "cancel", onClick = dismiss) },
+    )
+}
+
+private const val NARROW_WINDOW = 600
+
+/** From this width on the list of sessions stays beside a conversation and a device. */
+private val listAndDevice = 1000.dp
+private const val DEVICE_SHARE = 0.46f
+
+/** The form for a computer of the list, by its id. */
+private const val ADD_LISTED = "add/"
+
+/** The page between sending the first message and the conversation. */
+private const val STARTING = "starting"
+private const val SETTINGS_LIST = "settings"
+
+private const val NO_WAY_THERE =
+    "This phone has no connection to that computer. Add one under Connections to open the session."
+
+/** The pages over a conversation that belong to it. */
+internal const val FILES = "files"
+internal const val TERMINAL = "terminal"
+internal const val BROWSER = "browser"
+internal const val DEVICE = "device"
+
+internal fun replacementSession(
+    route: String,
+    stack: List<String>,
+    machine: String?,
+    session: String?,
+) = session?.takeIf {
+    machine != null &&
+        route.startsWith("session/") &&
+        route !in stack &&
+        stack.lastOrNull() == "session/$machine/$it"
+}
+
+/** The tab [route] belongs to: a tab's root route names it, and other routes sit on [fallback]. */
+internal fun placeOfRoute(route: String, fallback: Place): Place =
+    when (route) {
+        "home" -> Place.SESSIONS
+        else -> Place.entries.find { "$it" == route } ?: fallback
+    }
+
+/**
+ * Whether the page at [route] sits above the tab bar on a narrow window. Settings and every page in
+ * it cover the bar, and so do the page of a computer that was added and a session when
+ * [fullScreenSessions].
+ */
+internal fun showsPlaces(route: String, fullScreenSessions: Boolean): Boolean =
+    when {
+        route.startsWith("page/$READY") -> false
+        route == SETTINGS || route.startsWith(IN_SETTINGS) -> false
+        route == STARTING || route.startsWith("session/") -> !fullScreenSessions
+        else -> true
+    }
+
+private const val BAR_IN = 150
+private const val BAR_OUT = 100
+private const val SETTINGS = "page/settings"
+private const val IN_SETTINGS = "settings/"
+private const val IN_AUTOMATIONS = "automation/"
+private const val IN_FORM = "automation-form/"
+
+/** The page of a connection that was added, before its id. */
+private const val READY = "ready/"
+
+private fun String.automationMachine() = substringBeforeLast('/')
+
+private fun String.automationId() = substringAfterLast('/')
+
+/** The form of a new automation has no id after the connection. */
+private fun String.formKey() = AutomationKey(automationMachine(), automationId().ifEmpty { null })
+
+/** The pages about one connection, which close when it is gone. */
+private val connectionPages = setOf("connection", "edit", "server", "help")
+
+@Composable
+internal fun ShellScreen(shell: Shell) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle.currentStateFlow
+    val activity = LocalActivity.current as? MainActivity
+    val window = LocalWindowInfo.current
+    val machines by shell.machines.collectAsState()
+    val message by shell.message.collectAsState()
+    var place by rememberSaveable { mutableStateOf(Place.SESSIONS) }
+    var selected by rememberSaveable { mutableStateOf<String?>(null) }
+    var session by rememberSaveable { mutableStateOf<String?>(null) }
+    var over by rememberSaveable { mutableStateOf<String?>(null) }
+    var pages by rememberSaveable { mutableStateOf(emptyList<String>()) }
+    var subject by rememberSaveable { mutableStateOf<String?>(null) }
+    var only by rememberSaveable { mutableStateOf<String?>(null) }
+    var composing by rememberSaveable { mutableStateOf(false) }
+    var composingOn by rememberSaveable { mutableStateOf<String?>(null) }
+    var refusal by rememberSaveable { mutableStateOf<Refusal?>(null) }
+    var automation by rememberSaveable { mutableStateOf<String?>(null) }
+    var editing by rememberSaveable { mutableStateOf<String?>(null) }
+    var fromAutomation by rememberSaveable { mutableStateOf(false) }
+    var failedRun by rememberSaveable { mutableStateOf(false) }
+    val missions = rememberMissionPlace()
+    val homeView = rememberHomeView()
+    val sheet = rememberSideSheet()
+    val watch = activity?.watch
+    val opening = watch?.opening?.collectAsState()?.value
+    var pending by rememberSaveable { mutableStateOf<String?>(null) }
+    val foreground by lifecycle.collectAsState()
+    val currentMachine = machines?.find { it.entry.id == selected }
+    val working =
+        machines
+            ?.filter { key(it.entry.id) { it.state() } is MachineState.Connected }
+            ?.firstOrNull()
+    val subjectMachine =
+        machines?.find { it.entry.id == subject }
+            ?: currentMachine
+            ?: working
+            ?: machines?.firstOrNull()
+    val source = currentMachine?.sessions
+    val fitsDevice by rememberUpdatedState(window.containerDpSize.fitsDeviceBeside())
+    val deviceBeside = over == DEVICE && fitsDevice
+    fun bare() =
+        (over == null || over == DEVICE && fitsDevice) &&
+            place == Place.SESSIONS &&
+            pages.isEmpty() &&
+            !composing
+    val seen =
+        window.isWindowFocused &&
+            foreground == Lifecycle.State.RESUMED &&
+            activity?.covers == 0 &&
+            source?.visuals?.full == null
+    val uncovered = seen && bare()
+    val shownAutomation = automation?.takeIf {
+        seen && editing == null && place == Place.AUTOMATIONS && pages.isEmpty()
+    }
+    val screen =
+        if (shownAutomation != null)
+            NoticeDestination(
+                shownAutomation.automationMachine(),
+                NoticeSubject(shownAutomation.automationId(), NoticeAbout.AUTOMATION),
+            )
+        else if (uncovered && currentMachine != null)
+            session?.let { NoticeDestination(currentMachine.entry.id, it) }
+        else null
+    DisposableEffect(watch, screen) {
+        watch?.screen(screen)
+        onDispose { watch?.screen(null) }
+    }
+    fun leaveLinks() = machines?.forEach { it.sessions?.links?.close() }
+    fun openLink(machine: Machine, link: LinkVisit) {
+        val sessions = machine.sessions ?: return
+        val data = sessions.link.directory.snapshot.value.session(link.session)?.data
+        val project = (data as? EntityData.Session)?.project ?: return
+        val tab = if (link.kind == LinkedKind.PULL) ForgeTab.PULLS else ForgeTab.ISSUES
+        val forge = sessions.forge
+        pending = null
+        subject = machine.entry.id
+        pages = emptyList()
+        place = Place.FORGE
+        fun show() {
+            forge.open(project, tab, "${link.number}")
+            sessions.links.visiting = true
+        }
+        forge.store?.leaving(::show) ?: show()
+    }
+    fun leaveForm() {
+        val left = editing?.formKey() ?: return
+        machines?.firstNotNullOfOrNull { it.sessions }?.drafts?.automations?.leave(left)
+        editing = null
+    }
+    fun openSession(machine: Machine, id: String) {
+        leaveLinks()
+        fromAutomation = false
+        pending = null
+        over = null
+        composing = false
+        pages = emptyList()
+        place = Place.SESSIONS
+        selected = machine.entry.id
+        session = id
+        machine.sessions
+            ?.shownDirectory()
+            ?.runOf(id)
+            ?.takeUnless { it.kept }
+            ?.let {
+                leaveForm()
+                automation = "${machine.entry.id}/${it.automation}"
+                failedRun = false
+                fromAutomation = true
+            }
+        for (other in machines.orEmpty()) other.sessions?.newSession?.leaveMade()
+        machine.sessions?.let { sessions ->
+            sessions.selected.value = id
+            sessions.reads.open(id) {
+                sessions.visuals?.full == null &&
+                    window.isWindowFocused &&
+                    lifecycle.value == Lifecycle.State.RESUMED &&
+                    activity?.covers == 0 &&
+                    shell.machines.value.orEmpty().any { it.sessions === sessions } &&
+                    selected == machine.entry.id &&
+                    session == id &&
+                    bare()
+            }
+        }
+    }
+    fun openMission(machine: Machine, id: String, page: String? = null) {
+        val chat = machine.sessions?.shownDirectory()?.chatOf(id)
+        if (chat != null) {
+            openSession(machine, chat)
+            over = page
+        } else {
+            session = null
+            over = null
+            pages = emptyList()
+            composing = false
+            place = Place.MISSIONS
+            missions.waiting = "${machine.entry.id}/$id"
+        }
+    }
+    fun openPlace(machine: Machine, row: SessionRow, to: SessionView) {
+        openSession(machine, row.id)
+        over = machine.sessions?.visit(row, to)
+    }
+    fun go(next: Place) {
+        pending = null
+        if (next == place && next == Place.SESSIONS && pages.isEmpty()) homeView.toTop()
+        leaveLinks()
+        fromAutomation = false
+        pages = emptyList()
+        composing = false
+        place = next
+    }
+    fun show(vararg next: String, connection: String? = null) {
+        pending = null
+        if (connection != null) subject = connection
+        composing = false
+        pages = next.toList()
+    }
+    fun openProject(connection: String, project: String) {
+        val sessions = machines?.find { it.entry.id == connection }?.sessions ?: return
+        val epoch = sessions.link.directory.snapshot.value.cursor?.epoch ?: return
+        sessions.projects.open(project, epoch, alone = true)
+        show("projects", connection = connection)
+    }
+    fun machineOf(connection: String) = machines?.find { it.entry.id == connection }
+    LaunchedEffect(machines, subject, pages) {
+        val saved = machines?.map { it.entry.id } ?: return@LaunchedEffect
+        if (subject !in saved) pages = pages.takeWhile { it !in connectionPages }
+        pages = pages.takeWhile { !it.startsWith(READY) || it.removePrefix(READY) in saved }
+        if (selected != null && selected !in saved) {
+            selected = null
+            session = null
+            over = null
+            pending = null
+        }
+    }
+    if (watch != null) {
+        NotificationPermission(activity)
+        LaunchedEffect(opening, machines) {
+            val request = opening ?: return@LaunchedEffect
+            val all = machines ?: return@LaunchedEffect
+            if (!watch.opening.compareAndSet(request, null)) return@LaunchedEffect
+            val target = request.target
+            val machine =
+                target?.machine?.let { id ->
+                    all.find { it.entry.id == id } ?: all.find { it.serverId == id }
+                }
+            val guest = target?.takeIf { it.subject.guest }?.id
+            if (target != null && machine == null && guest == null)
+                shell.message.value = NO_WAY_THERE
+            (activity.application as WhalesharkApp).hub.desk.press(guest)
+            if (machine != null && target.subject.automation) {
+                currentMachine?.sessions?.visuals?.closeFull()
+                show()
+                sheet.open = false
+                leaveForm()
+                automation = "${machine.entry.id}/${target.id}"
+                failedRun = true
+                place = Place.AUTOMATIONS
+                return@LaunchedEffect
+            }
+            machine?.sessions?.visuals?.closeFull()
+            selected = machine?.entry?.id
+            session = null
+            pending = target?.takeIf { machine != null && !it.subject.spoken }?.id
+            over = null
+            composing = false
+            pages = emptyList()
+            sheet.open = false
+            place = Place.SESSIONS
+        }
+    }
+    if (pending != null && currentMachine != null && source != null) {
+        val state by source.link.state.collectAsState()
+        val activityState by source.link.directory.activity.collectAsState()
+        val shown = currentMachine.shownDirectory()
+        LaunchedEffect(source, state, activityState, shown, pending, uncovered) {
+            val id = pending ?: return@LaunchedEffect
+            if (!uncovered) return@LaunchedEffect
+            val listed = EntityKey("session", id) in shown.entities
+            val current = source.connection != null && activityState.current
+            val refusal = state.refusal().takeUnless { state == MachineState.Idle }
+            if (!listed && !current && refusal == null) return@LaunchedEffect
+            pending = null
+            if (listed) openSession(currentMachine, id)
+            else
+                shell.message.value =
+                    if (current) "This session no longer exists."
+                    else "${refusal?.about(currentMachine.name)}, so this session cannot be opened."
+        }
+    }
+    val permission =
+        rememberLauncherForActivityResult(remember { RequestPermission() }) { granted ->
+            if (!granted) shell.message.value = LAN_REFUSED
+            shell.pendingPermission.value?.let(shell::connect)
+            shell.pendingPermission.value = null
+            activity?.refreshNotifications()
+        }
+    val connect: (MachineEntry) -> Unit = { entry ->
+        if (Build.VERSION.SDK_INT >= 37 && shell.needsPermission(entry)) {
+            shell.pendingPermission.value = entry.id
+            permission.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
+        } else shell.connect(entry.id)
+    }
+    val refreshing = rememberCoroutineScope()
+    val homeRefresh = remember { HomeRefresh(refreshing) }
+    val start = (activity?.application as? WhalesharkApp)?.start
+    val addState by shell.addState.collectAsState()
+    LaunchedEffect(addState) {
+        val saved = addState as? AddState.Saved ?: return@LaunchedEffect
+        if (shell.addState.compareAndSet(saved, AddState.Idle)) {
+            pending = null
+            pages = if (start?.finished == false) emptyList() else listOf(READY + saved.entry.id)
+            place = Place.SESSIONS
+            over = null
+            composing = false
+            session = null
+            subject = saved.entry.id
+            connect(saved.entry)
+        }
+    }
+    fun leaveMissionSession(machine: Machine, of: MissionOf, left: String) {
+        if (of.part != null || of.session != left) openMission(machine, of.mission, OVERVIEW)
+        else {
+            session = null
+            go(Place.MISSIONS)
+        }
+    }
+    val archived = machines?.find { it.sessions?.archives?.showing == true }
+    val page = pages.lastOrNull()
+    val visited = subjectMachine?.sessions?.takeIf { it.links.visiting }
+    val back: () -> Unit = {
+        pending = null
+        when {
+            page == "projects" && subjectMachine?.sessions?.projects?.back() == true -> Unit
+            page != null -> pages = pages.dropLast(1)
+            place == Place.FORGE && visited?.forge?.onItem == true ->
+                visited.forge.store?.leaving {
+                    visited.links.visiting = false
+                    place = Place.SESSIONS
+                }
+            place == Place.FORGE && subjectMachine?.sessions?.forge?.back() == true -> Unit
+            place == Place.AUTOMATIONS && editing != null -> leaveForm()
+            place == Place.AUTOMATIONS && automation != null -> automation = null
+            place == Place.MISSIONS && missions.back() -> Unit
+            place != Place.SESSIONS -> {
+                visited?.links?.visiting = false
+                place = Place.SESSIONS
+            }
+            over == CHANGE_PROJECT -> over = OVERVIEW
+            over != null -> over = null
+            session != null -> {
+                val left = session.orEmpty()
+                val of = source?.shownDirectory()?.missionOf(left)
+                if (of != null) leaveMissionSession(currentMachine, of, left)
+                else {
+                    session = null
+                    if (fromAutomation) go(Place.AUTOMATIONS)
+                }
+            }
+            else -> archived?.sessions?.archives?.close()
+        }
+    }
+    val backToSessions = start?.backToSessions == true
+    LaunchedEffect(backToSessions) {
+        if (backToSessions) {
+            start.wentBackToSessions()
+            go(Place.SESSIONS)
+        }
+    }
+    val dialogs = retain { ServerDialogs() }
+    val usage = retain { UsageState() }
+    LaunchedEffect(machines) {
+        machines?.let { all ->
+            usage.keepOnly(all.mapNotNull { m -> m.sessions?.let { m.entry.id to it } }.toMap())
+        }
+    }
+    var identified by rememberSaveable { mutableStateOf<String?>(null) }
+    val all = machines
+    val app = activity?.application as? WhalesharkApp
+    val forgeOverview = app?.forge ?: retain { ForgeOverview(MainScope(), null) }
+    val prompts = retain { PromptKeeper() }
+    CompositionLocalProvider(
+        LocalPromptKeeper provides prompts,
+        LocalPhoneSettings provides (app?.phone ?: LocalPhoneSettings.current),
+        LocalReading provides (app?.reading ?: LocalReading.current),
+        LocalVoice provides (app?.voice ?: LocalVoice.current),
+        LocalReadAloud provides app?.readAloud,
+        LocalStart provides (app?.start ?: LocalStart.current),
+        LocalSharers provides
+            (app?.let { Sharers(it.shared, machines.orEmpty().size > 1) } ?: LocalSharers.current),
+        LocalHub provides app?.hub,
+        LocalServers provides machines.orEmpty(),
+        LocalOpenSettings provides { show(it) },
+        LocalProjectDoors provides
+            ProjectDoors(
+                ::openProject,
+                { connection, id -> machineOf(connection)?.let { openSession(it, id) } },
+                { connection, row, to -> machineOf(connection)?.let { openPlace(it, row, to) } },
+            ),
+        LocalOpenAgent provides { machine, agent -> show("agents/$agent", connection = machine) },
+    ) {
+        prompts.Show()
+        app?.hub?.let { hub ->
+            AskedGuest(
+                hub.desk,
+                free = bare() && session == null,
+                { at ->
+                    selected = at.connection
+                    pending = at.session
+                },
+            ) {
+                show("settings", "hub")
+            }
+            if (pending == null) GuestSheets(hub, machines.orEmpty()) { show("settings", it) }
+        }
+        Surface(Modifier.fillMaxSize()) {
+            if (all != null)
+                BoxWithConstraints(Modifier.fillMaxSize()) {
+                    val wide by rememberUpdatedState(maxWidth >= NARROW_WINDOW.dp)
+                    val everyMachine by rememberUpdatedState(all)
+                    val machine by rememberUpdatedState(all.find { it.entry.id == selected })
+                    val about by rememberUpdatedState(subjectMachine)
+                    val chosen by rememberUpdatedState(all.find { it.entry.id == subject })
+                    val sessions = machine?.sessions
+                    val opened = if (machine != null) session else null
+                    val sessionPages = remember { mutableStateListOf<String>() }
+                    val removed = sessions?.removedWithProject
+                    LaunchedEffect(removed) {
+                        if (sessions == null || removed == null) return@LaunchedEffect
+                        sessions.removedWithProject = null
+                        if (session != removed.session) return@LaunchedEffect
+                        session = null
+                        shell.message.value =
+                            "The folder ${removed.projectName.marked()} was removed from Whaleshark."
+                    }
+                    val left =
+                        sessions?.rowActions?.done?.takeIf {
+                            it.inside && it.action == RowAction.ARCHIVE
+                        }
+                    LaunchedEffect(left) {
+                        if (left == null || session != left.row.id) return@LaunchedEffect
+                        val on = machine
+                        val of = left.row.owner as? MissionOf
+                        if (of != null && on != null) leaveMissionSession(on, of, left.row.id)
+                        else {
+                            session = null
+                            if (fromAutomation) go(Place.AUTOMATIONS)
+                        }
+                    }
+                    val held = opened ?: sessionPages.lastOrNull()
+                    if (sessions != null && held != null) {
+                        RetainedEffect(sessions, held) {
+                            sessions.selected.value = held
+                            onRetire { sessions.selected.compareAndSet(held, null) }
+                        }
+                    }
+                    if (sessions != null && opened != null && place == Place.SESSIONS)
+                        FollowDevices(sessions)
+                    val started = sessions?.newSession
+                    LaunchedEffect(started, started?.destination, started?.pending, over) {
+                        if (over != null) sessions?.visuals?.closeFull()
+                        if (over != STARTING || started == null || machine?.sessions !== sessions)
+                            return@LaunchedEffect
+                        val destination = started.destination
+                        if (destination != null) {
+                            session = destination
+                            over = null
+                        } else if (started.pending == null) {
+                            over = null
+                            composing = true
+                        }
+                    }
+                    val panel = chosen?.server
+                    val probes =
+                        page == "server" ||
+                            page == "connection" && key(panel) { chosen?.state() }.needsServerCard()
+                    if (panel != null && probes) {
+                        RetainedEffect(panel) {
+                            panel.send(ServerCommand.OPEN, panel.current())
+                            onRetire {}
+                        }
+                    }
+                    LaunchedEffect(panel, page) {
+                        if (page == "server" && chosen != null && panel == null)
+                            pages = pages.dropLast(1)
+                    }
+                    val drafting = all.find {
+                        val form = it.sessions?.newSession
+                        it.entry.id == composingOn &&
+                            (composing || form?.draft?.empty == false || form?.made != null)
+                    }
+                    val written = all.find {
+                        composingOn == null && it.entry.id == it.sessions?.drafts?.newestStart()
+                    }
+                    val starting = drafting ?: written ?: startingMachine(all, only, selected)
+                    StartWhereMade(all, starting) { composingOn = it.entry.id }
+                    val showStart = wide && bare() && opened == null && pending == null
+                    val form = starting?.sessions?.newSession.takeIf { composing || showStart }
+                    if (form != null) {
+                        RetainedEffect(form) {
+                            form.restore(starting?.project?.value)
+                            onRetire { form.close() }
+                        }
+                    }
+                    fun compose(machine: Machine) {
+                        pending = null
+                        composingOn = machine.entry.id
+                        pages = emptyList()
+                        place = Place.SESSIONS
+                        over = null
+                        session = null
+                        composing = true
+                    }
+                    val adding = all.find { it.sessions?.projects?.startsSession == true }
+                    LaunchedEffect(adding) {
+                        adding?.sessions?.projects?.startsSession = false
+                        if (adding != null && page == "projects") compose(adding)
+                    }
+                    app?.let { ForgetUnusedProjects(all, it.toBring) }
+                    if (activity != null)
+                        TakeShared(
+                            (activity.application as WhalesharkApp).sharing,
+                            starting,
+                            ::compose,
+                        )
+                    val sources = all.map { key(it.entry.id) { it.source() } }
+                    val split = rememberSessionSplit(maxWidth)
+                    val nextRequest by
+                        rememberUpdatedState(
+                            if (opened == null && (!wide || !bare() || pending != null)) null
+                            else
+                                nextRequest(
+                                    sources,
+                                    currentMachine,
+                                    opened,
+                                    shell,
+                                    compact = split.compact,
+                                ) { target, id ->
+                                    if (
+                                        bare() &&
+                                            pending == null &&
+                                            selected == currentMachine?.entry?.id &&
+                                            session == opened
+                                    )
+                                        openSession(target, id)
+                                }
+                        )
+                    val half = this.maxWidth / 2 - railWidth + paneGap / 2
+                    fun tab(next: Place) {
+                        if (!wide)
+                            when (next) {
+                                Place.SESSIONS -> {
+                                    session = null
+                                    over = null
+                                    archived?.sessions?.archives?.close()
+                                }
+                                Place.FORGE -> about?.sessions?.forge?.close()
+                                Place.AUTOMATIONS -> {
+                                    leaveForm()
+                                    automation = null
+                                }
+                                Place.MISSIONS -> missions.close()
+                                else -> Unit
+                            }
+                        go(next)
+                    }
+                    val directories = sources.map { it.directory }
+                    val runs =
+                        remember(directories) {
+                            directories.mapNotNull { it.runsState() }.minOrNull()
+                        }
+                    val openRun = opened?.let { id ->
+                        sources
+                            .find { it.id == selected }
+                            ?.directory
+                            ?.runOf(id)
+                            ?.takeUnless { it.kept }
+                    }
+                    val ofMission = opened?.let { id ->
+                        sources.find { it.id == selected }?.directory?.missionOf(id)
+                    }
+                    fun frameAt(at: Place) =
+                        Frame(
+                            at,
+                            half.takeIf { wide },
+                            sheet,
+                            sources.any { it.trouble != null },
+                            when {
+                                wide && pages.firstOrNull() == SETTINGS_LIST -> null
+                                at == Place.SESSIONS && ofMission != null -> Place.MISSIONS
+                                at == Place.SESSIONS && openRun != null -> Place.AUTOMATIONS
+                                else -> at
+                            },
+                            runs,
+                            sources.sumOf { it.directory.missionsWaiting() },
+                            ::tab,
+                        )
+                    val frame = frameAt(place)
+                    val latestFrame = rememberUpdatedState(frame)
+                    val starter =
+                        starting?.sessions?.let { own ->
+                            fun open() {
+                                if (!own.newSession.shown)
+                                    own.newSession.open(starting.project.value)
+                                compose(starting)
+                            }
+                            Starter(
+                                composing,
+                                { if (it) open() else composing = false },
+                            ) { room ->
+                                key(own) {
+                                    StartComposer(
+                                        starting,
+                                        own,
+                                        all.filter { it.sessions != null },
+                                        room,
+                                        StartActions(
+                                            { other, project ->
+                                                other.sessions
+                                                    ?.newSession
+                                                    ?.takeOver(
+                                                        own.newSession,
+                                                        starting.name,
+                                                        project,
+                                                    )
+                                                compose(other)
+                                            },
+                                            {
+                                                own.projects.add()
+                                                show("projects", connection = starting.entry.id)
+                                            },
+                                            {
+                                                selected = starting.entry.id
+                                                session = null
+                                                composingOn = starting.entry.id
+                                                composing = false
+                                                over = STARTING
+                                            },
+                                            { composing = false },
+                                            ::open,
+                                        ),
+                                        composing,
+                                        wide,
+                                    )
+                                }
+                            }
+                        }
+                    val latestStarter = rememberUpdatedState(starter)
+                    val gettingStarted by rememberUpdatedState(showsGettingStarted(all))
+                    val beforePage = pages.getOrNull(pages.size - 2)
+                    val addsForPage =
+                        page == "projects" &&
+                            if (beforePage == null) gettingStarted else beforePage.startsWith(READY)
+                    val addsProject = about?.sessions?.projects?.run { adder ?: editor } != null
+                    LaunchedEffect(addsForPage, addsProject) {
+                        if (addsForPage && !addsProject) pages = pages.dropLast(1)
+                    }
+                    val refreshAll =
+                        Refresh(homeRefresh.going) {
+                            homeRefresh.start(all) { connect(it.entry) }
+                        }
+                    var creating by remember { mutableStateOf<AutomationStart?>(null) }
+                    val home: @Composable (Frame) -> Unit = { homeFrame ->
+                        val showing = archived
+                        if (gettingStarted)
+                            GettingStarted(all, activity?.let { startNotices(it) }, !wide) {
+                                page,
+                                connection ->
+                                show(page, connection = connection)
+                            }
+                        else if (all.isEmpty())
+                            TabPage(homeFrame) { StartScreen({ show("add") }, { show("scan") }) }
+                        else if (showing?.sessions != null)
+                            key(showing.sessions) {
+                                ArchivePane(
+                                    showing.source(),
+                                    sources.across(),
+                                    all.size > 1,
+                                    opened.takeIf { selected == showing.entry.id },
+                                    {
+                                        ConnectionChip(
+                                            all,
+                                            showing,
+                                            Modifier.padding(
+                                                start = 16.dp,
+                                                top = 8.dp,
+                                                end = 16.dp,
+                                            ),
+                                        ) { id ->
+                                            showing.sessions.archives.close()
+                                            all.find { it.entry.id == id }
+                                                ?.sessions
+                                                ?.archives
+                                                ?.open()
+                                        }
+                                    },
+                                    { row, to -> openPlace(showing, row, to) },
+                                ) {
+                                    openSession(showing, it)
+                                }
+                            }
+                        else {
+                            val filter =
+                                HomeFilter(
+                                    only?.takeIf { id -> all.any { it.entry.id == id } },
+                                    all.mapNotNull { choice ->
+                                            key(choice.entry.id) {
+                                                choice.project.collectAsState().value?.let {
+                                                    choice.entry.id to it
+                                                }
+                                            }
+                                        }
+                                        .ifEmpty { null }
+                                        ?.let { ProjectFilter(it.toMap()) },
+                                )
+                            fun find(id: String) = all.find { it.entry.id == id }
+                            HomePane(
+                                homeFrame,
+                                sources,
+                                filter,
+                                homeView,
+                                opened?.let { "$selected/$it" },
+                                HomeActions(
+                                    open = { id, session, place ->
+                                        find(id)?.let {
+                                            it.sessions?.place = place?.run {
+                                                SessionPlace(this.session, item, seq)
+                                            }
+                                            openSession(it, session)
+                                        }
+                                    },
+                                    openPlace = { id, row, to ->
+                                        find(id)?.let { openPlace(it, row, to) }
+                                    },
+                                    filter = { next ->
+                                        only = next.connection
+                                        for (choice in all) choice.project.value =
+                                            next.project?.places?.get(choice.entry.id)
+                                    },
+                                    addProject = { show("projects", connection = it) },
+                                    openConnection = { show("connection", connection = it) },
+                                    start = starter.takeUnless { wide },
+                                    newSession =
+                                        if (wide && opened != null && starter != null)
+                                            ({ starter.toggle(true) })
+                                        else null,
+                                    refresh = refreshAll,
+                                ),
+                                opening = pending != null,
+                                notice = {
+                                    MeetingNotices(all)
+                                    for (added in all) key(added.entry.id) {
+                                        added.sessions?.let {
+                                            CloneNotices(
+                                                it,
+                                                added.state() as? MachineState.Connected,
+                                                Modifier.padding(
+                                                    horizontal = 16.dp,
+                                                    vertical = 8.dp,
+                                                ),
+                                                added.name.takeIf { all.size > 1 },
+                                            )
+                                            NotBrought(
+                                                it,
+                                                added.state() as? MachineState.Connected,
+                                                Modifier.padding(
+                                                    horizontal = 16.dp,
+                                                    vertical = 8.dp,
+                                                ),
+                                            )
+                                        }
+                                        InstallNotice(
+                                            added,
+                                            dialogs,
+                                            { connect(added.entry) },
+                                        ) {
+                                            show("connection", connection = added.entry.id)
+                                        }
+                                    }
+                                    if (activity != null)
+                                        SharedLine((activity.application as WhalesharkApp).sharing)
+                                    if (activity != null)
+                                        UpdateLine((activity.application as WhalesharkApp).updates)
+                                    app?.hub?.let { hub ->
+                                        HubLine(hub) { show("settings", "hub") }
+                                    }
+                                    if (activity != null)
+                                        RefusalLine(activity.watch) { event ->
+                                            refusal = event
+                                            show("notifications")
+                                        }
+                                },
+                            )
+                        }
+                    }
+                    fun openForm(machine: String, draft: AutomationDraft? = null) {
+                        val forms = sources.find { it.id == machine }?.sessions?.drafts?.automations
+                        if (draft != null) forms?.set(AutomationKey(machine, null), draft)
+                        editing = "$machine/"
+                    }
+                    fun makeAutomation(draft: AutomationDraft?) {
+                        val forms =
+                            sources.firstNotNullOfOrNull { it.sessions }?.drafts?.automations
+                        val on =
+                            if (draft == null) forms?.fresh?.machine
+                            else
+                                sources
+                                    .find {
+                                        it.connected != null &&
+                                            it.sessions?.automations?.old == false
+                                    }
+                                    ?.id
+                        if (on != null) openForm(on, draft)
+                    }
+                    val automationPage: @Composable (String) -> Unit = { shown ->
+                        val owner = sources.find { it.id == shown.automationMachine() }
+                        if (owner == null)
+                            Page(null, back.takeIf { !wide }) {
+                                Quiet(
+                                    LineIcons.calendarClock,
+                                    AUTOMATION_REMOVED,
+                                    Modifier.weight(1f),
+                                )
+                            }
+                        else
+                            key(owner.sessions, shown) {
+                                AutomationPage(
+                                    owner,
+                                    shown.automationId(),
+                                    all.size > 1,
+                                    failedRun,
+                                    back.takeIf { !wide },
+                                    { if (automation == shown) automation = null },
+                                    { editing = shown },
+                                    { openForm(owner.id, it) },
+                                ) { id ->
+                                    all.find { it.entry.id == owner.id }
+                                        ?.let {
+                                            openSession(it, id)
+                                            fromAutomation = true
+                                        }
+                                }
+                            }
+                    }
+                    val automationForm: @Composable (String) -> Unit = { shown ->
+                        val key = shown.formKey()
+                        val owner = sources.find { it.id == key.machine }
+                        val forms = owner?.sessions?.drafts?.automations
+                        if (owner == null)
+                            Page(null, back.takeIf { !wide }) {
+                                Quiet(
+                                    LineIcons.calendarClock,
+                                    AUTOMATION_REMOVED,
+                                    Modifier.weight(1f),
+                                )
+                            }
+                        else
+                            key(owner.sessions, shown) {
+                                AutomationForm(
+                                    owner,
+                                    sources,
+                                    key,
+                                    FormActions(
+                                        back,
+                                        discard = {
+                                            forms?.drop(key)
+                                            editing = null
+                                        },
+                                        saved = { id ->
+                                            editing = null
+                                            failedRun = false
+                                            automation = "${key.machine}/$id"
+                                        },
+                                        move = { other ->
+                                            forms?.move(key, other)
+                                            editing = "$other/"
+                                        },
+                                        ask = { creating = it },
+                                    ),
+                                )
+                            }
+                    }
+                    val automations: @Composable (Frame, (@Composable () -> Unit)?) -> Unit =
+                        { itsFrame, side ->
+                            val shown = automation
+                            val list: @Composable () -> Unit = {
+                                AutomationsScreen(
+                                    itsFrame,
+                                    sources,
+                                    shown.takeIf { itsFrame.wide },
+                                    refreshAll,
+                                    { connection, id ->
+                                        leaveForm()
+                                        failedRun = false
+                                        automation = "$connection/$id"
+                                    },
+                                    ::makeAutomation,
+                                ) {
+                                    creating = it
+                                }
+                            }
+                            val pane = editing
+                            Panes(
+                                itsFrame.listWidth,
+                                list,
+                                side
+                                    ?: pane
+                                        ?.takeIf { itsFrame.wide }
+                                        ?.let { ({ automationForm(it) }) }
+                                    ?: shown
+                                        ?.takeIf { itsFrame.wide }
+                                        ?.let { ({ automationPage(it) }) },
+                            ) {
+                                Page(null, null) {
+                                    Quiet(
+                                        LineIcons.calendarClock,
+                                        "Choose an automation",
+                                        Modifier.fillMaxHeight(),
+                                    )
+                                }
+                            }
+                        }
+                    val missionActions =
+                        MissionActions(
+                            refreshAll,
+                            back,
+                            { on, id -> machineOf(on)?.let { openMission(it, id) } },
+                            { on, id -> machineOf(on)?.let { openSession(it, id) } },
+                        )
+                    OpenWhenStarted(
+                        missions,
+                        sources,
+                        place == Place.MISSIONS && pages.isEmpty(),
+                        missionActions.open,
+                    )
+                    creating?.let { start ->
+                        CreateWithAgent(start, sources, { creating = null }) { id ->
+                            editing?.formKey()?.let { left ->
+                                sources
+                                    .find { it.id == left.machine }
+                                    ?.sessions
+                                    ?.drafts
+                                    ?.automations
+                                    ?.drop(left)
+                                editing = null
+                            }
+                            all.find { it.entry.id == id }?.let(::compose)
+                        }
+                    }
+                    val inSettings = pages.firstOrNull() == SETTINGS_LIST
+                    fun openArchive() {
+                        split.hidden = false
+                        go(Place.SESSIONS)
+                        sources
+                            .filter { it.sessions != null }
+                            .maxByOrNull { it.directory.archivedCount() ?: 0 }
+                            ?.sessions
+                            ?.archives
+                            ?.open()
+                    }
+                    val settingsList: @Composable () -> Unit = {
+                        SettingsScreen(
+                            pages.getOrNull(1),
+                            about,
+                            all.size,
+                            activity?.notifications?.allowed,
+                            { pages = emptyList() },
+                        ) { next ->
+                            refusal = null
+                            when (next) {
+                                "projects" -> {
+                                    for (one in all) one.sessions?.projects?.leaveAlone()
+                                    show(next)
+                                }
+                                "archived" -> {
+                                    pages = emptyList()
+                                    openArchive()
+                                }
+                                else -> show("settings", next)
+                            }
+                        }
+                    }
+                    val listOutside = wide && (place == Place.SESSIONS || inSettings)
+                    val withDevice =
+                        deviceBeside && place == Place.SESSIONS && pages.isEmpty() && opened != null
+                    val listCovered = withDevice && maxWidth < listAndDevice
+                    val sessionList = listOutside && !inSettings && !listCovered
+                    val listToggle: @Composable () -> Unit = {
+                        RoundAction(
+                            if (split.hidden || listCovered) LineIcons.panelLeftOpen
+                            else LineIcons.panelLeftClose,
+                            if (split.hidden || listCovered) "Show session list"
+                            else "Hide session list",
+                            "toggle-session-list",
+                        ) {
+                            if (listCovered) {
+                                over = null
+                                split.hidden = false
+                            } else split.hidden = !split.hidden
+                        }
+                    }
+                    val beside = wide && !listOutside && pages.isNotEmpty()
+                    val stack: List<String> =
+                        Place.entries.filter { it != Place.SESSIONS && it != place }.map { "$it" } +
+                            listOfNotNull(
+                                "home",
+                                archived?.let { "archive/${it.entry.id}" },
+                                opened
+                                    ?.takeIf { wide || !composing }
+                                    ?.let { "session/$selected/$it" },
+                                OVERVIEW.takeIf { over == CHANGE_PROJECT },
+                                over.takeIf { !deviceBeside },
+                            ) +
+                            listOfNotNull(
+                                "$place".takeIf { place != Place.SESSIONS },
+                                automation
+                                    ?.takeIf { !wide && place == Place.AUTOMATIONS }
+                                    ?.let { "$IN_AUTOMATIONS$it" },
+                                editing
+                                    ?.takeIf { !wide && place == Place.AUTOMATIONS }
+                                    ?.let { "$IN_FORM$it" },
+                            ) +
+                            missions.routes.takeIf { !wide && place == Place.MISSIONS }.orEmpty() +
+                            if (beside) emptyList()
+                            else
+                                pages.mapIndexed { index, it ->
+                                    if (inSettings && index > 0) "$IN_SETTINGS$it" else "page/$it"
+                                }
+                    val latestStack = rememberUpdatedState(stack)
+                    val motion = remember { PageMotion() }
+                    val floating = remember { FloatingPlace() }
+                    val fullScreenSessions = LocalPhoneSettings.current.fullScreenSessions
+                    fun placed(route: String) =
+                        !wide &&
+                            showsPlaces(route, fullScreenSessions) &&
+                            !(route == DEVICE && source?.devices?.isTakenBy(session) == true) &&
+                            !(gettingStarted && route == "home") &&
+                            !(composing && (route == "home" || route.startsWith("archive/")))
+                    @Composable
+                    fun groundOf(route: String) =
+                        if (gettingStarted && !wide && route == "home")
+                            MaterialTheme.colorScheme.surfaceBright
+                        else MaterialTheme.colorScheme.surfaceDim
+                    var barHeight by remember { mutableStateOf(0.dp) }
+                    val density = LocalDensity.current
+                    fun pageKey(scene: Scene<String>) = scene.entries.last().contentKey
+                    fun move(from: Scene<String>, to: Scene<String>, forward: Boolean) =
+                        motion.start(pageKey(from), pageKey(to), forward)
+                    val pageOf: @Composable (String) -> Unit = { route ->
+                        val subjected = if (route in connectionPages) chosen else about
+                        val choose: @Composable () -> Unit = {
+                            if (subjected != null)
+                                ConnectionChip(
+                                    all,
+                                    subjected,
+                                    Modifier.padding(start = 16.dp, top = 8.dp, end = 16.dp),
+                                ) {
+                                    subject = it
+                                }
+                        }
+                        if (route == "settings")
+                            if (wide)
+                                Page(null, null) {
+                                    Quiet(
+                                        LineIcons.settings,
+                                        "Choose a setting.",
+                                        Modifier.weight(1f),
+                                    )
+                                }
+                            else settingsList()
+                        else
+                            SettingsPage(
+                                route,
+                                shell,
+                                all,
+                                subjected,
+                                dialogs,
+                                back.takeIf { !wide || !inSettings || pages.size > 2 },
+                                back,
+                                choose,
+                                { subject = it },
+                                connect,
+                                { identified = it },
+                                { pages = pages + it },
+                                {
+                                    subject = it
+                                    pages = pages.dropLast(1) + "connection"
+                                },
+                                { pages = pages.dropLast(1) },
+                                { leaveConnections ->
+                                    ConnectionsPage(
+                                        sources,
+                                        all,
+                                        dialogs,
+                                        leaveConnections,
+                                        ConnectionActions(
+                                            {
+                                                show(
+                                                    "settings",
+                                                    "connections",
+                                                    "connection",
+                                                    connection = it,
+                                                )
+                                            },
+                                            { show("settings", "connections", "add") },
+                                        ) { id ->
+                                            all.find { it.entry.id == id }
+                                                ?.let { connect(it.entry) }
+                                        },
+                                        app?.others,
+                                        shell,
+                                    ) {
+                                        show("settings", "connections", "$ADD_LISTED${it.id}")
+                                    }
+                                },
+                                app?.hub,
+                                {
+                                    NotificationScreen(
+                                        checkNotNull(activity),
+                                        refusal,
+                                        back.takeIf { !wide || !inSettings },
+                                    )
+                                },
+                                {
+                                    DiagnosticsPage(
+                                        all,
+                                        back.takeIf { !wide || !inSettings },
+                                        ::compose,
+                                        ::openSession,
+                                    )
+                                },
+                                { id ->
+                                    all.find { it.entry.id == id }
+                                        ?.let { added ->
+                                            ComputerReady(
+                                                added,
+                                                all,
+                                                activity?.let { startNotices(it) },
+                                                {
+                                                    subject = id
+                                                    pages = pages + it
+                                                },
+                                            ) {
+                                                pages = pages.dropLast(1)
+                                            }
+                                        }
+                                },
+                            )
+                    }
+                    SideSheet(
+                        sheet,
+                        wide,
+                        {
+                            SideMenu(
+                                sources,
+                                all,
+                                SideMenuActions(
+                                    {
+                                        sheet.open = false
+                                        show(it)
+                                    },
+                                    {
+                                        sheet.open = false
+                                        openArchive()
+                                    },
+                                    {
+                                        sheet.open = false
+                                        show("connection", connection = it)
+                                    },
+                                    {
+                                        sheet.open = false
+                                        show("add")
+                                    },
+                                ),
+                            )
+                        },
+                    ) {
+                        Column(
+                            Modifier.fillMaxSize()
+                                .background(groundOf(stack.last()))
+                                .windowInsetsPadding(
+                                    WindowInsets.safeDrawing.only(
+                                        WindowInsetsSides.Top + WindowInsetsSides.Horizontal
+                                    )
+                                )
+                        ) {
+                            for (choice in all) choice.sessions?.watching?.let { WatchFailure(it) }
+                            message?.let { text ->
+                                Row(
+                                    Modifier.padding(start = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text,
+                                        Modifier.weight(1f),
+                                        color = MaterialTheme.colorScheme.error,
+                                    )
+                                    IconAction(LineIcons.x, "Dismiss", "dismiss") {
+                                        shell.message.value = null
+                                    }
+                                }
+                            }
+                            app?.let {
+                                ReadAloudBar(it.readAloud) { read ->
+                                    it.watch.tap(
+                                        Opening(NoticeDestination(read.machine, read.session))
+                                    )
+                                }
+                            }
+                            Box(Modifier.weight(1f)) {
+                                Row(Modifier.fillMaxSize()) {
+                                    if (wide) PlaceRail(frame)
+                                    if (sessionList && split.mounted)
+                                        Box(
+                                            Modifier.sessionListPane(split).opens(sheet) {
+                                                split.hidden = true
+                                            }
+                                        ) {
+                                            CompositionLocalProvider(
+                                                LocalFloatingPlace provides floating
+                                            ) {
+                                                ListGround {
+                                                    if (ofMission == null) home(frame)
+                                                    else
+                                                        MissionsScreen(
+                                                            frameAt(Place.MISSIONS),
+                                                            sources,
+                                                            "$selected/${ofMission.mission}",
+                                                            missionActions.refresh,
+                                                            { row ->
+                                                                missionActions.open(
+                                                                    row.source.id,
+                                                                    row.id,
+                                                                )
+                                                            },
+                                                        ) {
+                                                            missions.makes = true
+                                                            session = null
+                                                            go(Place.MISSIONS)
+                                                        }
+                                                }
+                                            }
+                                        }
+                                    else if (wide && inSettings)
+                                        ListGround(Modifier.width(half)) { settingsList() }
+                                    CompositionLocalProvider(
+                                        LocalGround provides
+                                            if (wide) Ground.CARD else Ground.SHEET,
+                                        LocalPageMotion provides motion,
+                                        LocalFloatingPlace provides floating,
+                                    ) {
+                                        NavDisplay(
+                                            backStack = stack,
+                                            onBack = back,
+                                            modifier =
+                                                Modifier.weight(1f)
+                                                    .clipToBounds()
+                                                    .then(
+                                                        if (sessionList)
+                                                            Modifier.listEdgeSwipe(split)
+                                                        else Modifier
+                                                    ),
+                                            transitionSpec = {
+                                                move(initialState, targetState, true)
+                                            },
+                                            popTransitionSpec = {
+                                                move(initialState, targetState, false)
+                                            },
+                                            predictivePopTransitionSpec = { edge ->
+                                                motion.follow(
+                                                    pageKey(initialState),
+                                                    pageKey(targetState),
+                                                    edge == NavigationEvent.EDGE_RIGHT,
+                                                )
+                                            },
+                                        ) { route ->
+                                            NavEntry(route, route) {
+                                                val base = latestFrame.value
+                                                val routeFrame =
+                                                    Frame(
+                                                        placeOfRoute(route, base.place),
+                                                        base.listWidth,
+                                                        base.sheet,
+                                                        base.attention,
+                                                        run = base.run,
+                                                        waiting = base.waiting,
+                                                        go = base.go,
+                                                    )
+                                                val currentStack = latestStack.value
+                                                Box(
+                                                    Modifier.fillMaxSize()
+                                                        .background(groundOf(route))
+                                                        .then(
+                                                            if (placed(route))
+                                                                Modifier.padding(bottom = barHeight)
+                                                                    .consumeWindowInsets(
+                                                                        PaddingValues(
+                                                                            bottom = barHeight
+                                                                        )
+                                                                    )
+                                                            else Modifier
+                                                        )
+                                                ) {
+                                                    val current = machine
+                                                    val currentStarter = latestStarter.value
+                                                    val toggle = listToggle.takeIf { wide }
+                                                    val subjected = about
+                                                    val conversation =
+                                                        if (route.startsWith("session/"))
+                                                            remember(route) { opened }
+                                                        else opened
+                                                    if (
+                                                        route.startsWith("session/") &&
+                                                            conversation != null
+                                                    )
+                                                        DisposableEffect(route) {
+                                                            sessionPages += conversation
+                                                            onDispose {
+                                                                sessionPages -= conversation
+                                                            }
+                                                        }
+                                                    val side: (@Composable () -> Unit)? =
+                                                        if (beside) ({ pageOf(pages.last()) })
+                                                        else null
+                                                    val replacement =
+                                                        replacementSession(
+                                                            route,
+                                                            currentStack,
+                                                            current?.entry?.id,
+                                                            session,
+                                                        )
+                                                    when {
+                                                        replacement != null && current != null ->
+                                                            OpeningSession(
+                                                                current,
+                                                                replacement,
+                                                                !wide,
+                                                                current.name.takeIf {
+                                                                    all.size > 1
+                                                                },
+                                                                toggle,
+                                                            )
+                                                        route == "home" ||
+                                                            route.startsWith("archive/") ->
+                                                            if (
+                                                                wide &&
+                                                                    currentStarter != null &&
+                                                                    pending == null
+                                                            )
+                                                                StartPane(
+                                                                    currentStarter,
+                                                                    nextRequest?.action,
+                                                                    toggle,
+                                                                )
+                                                            else if (wide)
+                                                                HomeHint(
+                                                                    everyMachine.isEmpty(),
+                                                                    nextRequest?.action?.takeIf {
+                                                                        session == null
+                                                                    },
+                                                                    toggle,
+                                                                )
+                                                            else home(routeFrame)
+                                                        route.startsWith("page/") ->
+                                                            pageOf(route.removePrefix("page/"))
+                                                        route.startsWith(IN_SETTINGS) ->
+                                                            pageOf(route.removePrefix(IN_SETTINGS))
+                                                        route == "${Place.USAGE}" -> {
+                                                            val sources =
+                                                                remember(everyMachine) {
+                                                                    everyMachine.mapNotNull { m ->
+                                                                        m.sessions?.let {
+                                                                            UsageSource(
+                                                                                m.entry.id,
+                                                                                m.name,
+                                                                                it,
+                                                                            )
+                                                                        }
+                                                                    }
+                                                                }
+                                                            if (side == null)
+                                                                UsageScreen(
+                                                                    routeFrame,
+                                                                    usage,
+                                                                    sources,
+                                                                )
+                                                            else
+                                                                Panes(
+                                                                    routeFrame.listWidth,
+                                                                    {
+                                                                        UsageScreen(
+                                                                            routeFrame,
+                                                                            usage,
+                                                                            sources,
+                                                                        )
+                                                                    },
+                                                                    side,
+                                                                )
+                                                        }
+                                                        route == "${Place.AUTOMATIONS}" ->
+                                                            automations(routeFrame, side)
+                                                        route.startsWith(IN_FORM) ->
+                                                            automationForm(
+                                                                remember(route) {
+                                                                    route.removePrefix(IN_FORM)
+                                                                }
+                                                            )
+                                                        route.startsWith(IN_AUTOMATIONS) ->
+                                                            automationPage(
+                                                                remember(route) {
+                                                                    route.removePrefix(
+                                                                        IN_AUTOMATIONS
+                                                                    )
+                                                                }
+                                                            )
+                                                        route == "${Place.MISSIONS}" ->
+                                                            MissionsPlace(
+                                                                routeFrame,
+                                                                missions,
+                                                                sources,
+                                                                missionActions,
+                                                                side,
+                                                            )
+                                                        isMissionRoute(route) ->
+                                                            MissionRoute(
+                                                                route,
+                                                                wide,
+                                                                missions,
+                                                                sources,
+                                                                missionActions,
+                                                            )
+                                                        route == "${Place.BOTS}" ->
+                                                            BotsPage(
+                                                                routeFrame,
+                                                                side,
+                                                            )
+                                                        route == "${Place.FORGE}" ->
+                                                            key(subjected?.sessions) {
+                                                                ForgeScreen(
+                                                                    routeFrame,
+                                                                    all,
+                                                                    subjected,
+                                                                    forgeOverview,
+                                                                    { on ->
+                                                                        on.sessions?.projects?.add()
+                                                                        show(
+                                                                            "projects",
+                                                                            connection =
+                                                                                on.entry.id,
+                                                                        )
+                                                                    },
+                                                                    {
+                                                                        if (
+                                                                            it.entry.id !=
+                                                                                subjected?.entry?.id
+                                                                        ) {
+                                                                            subjected
+                                                                                ?.sessions
+                                                                                ?.forge
+                                                                                ?.close()
+                                                                            subject = it.entry.id
+                                                                        }
+                                                                    },
+                                                                    back,
+                                                                    {
+                                                                        place == Place.FORGE &&
+                                                                            subjected != null &&
+                                                                            shell.machines.value
+                                                                                .orEmpty()
+                                                                                .any {
+                                                                                    it.sessions ===
+                                                                                        subjected
+                                                                                            .sessions
+                                                                                } &&
+                                                                            about?.entry?.id ==
+                                                                                subjected.entry.id
+                                                                    },
+                                                                    {
+                                                                        subjected?.let {
+                                                                            compose(it)
+                                                                        }
+                                                                    },
+                                                                    { id ->
+                                                                        subjected?.let {
+                                                                            openSession(it, id)
+                                                                        }
+                                                                    },
+                                                                    subjected
+                                                                        ?.sessions
+                                                                        ?.links
+                                                                        ?.visiting == true,
+                                                                    side,
+                                                                )
+                                                            }
+                                                        current?.sessions == null ->
+                                                            if (
+                                                                current != null &&
+                                                                    conversation != null
+                                                            )
+                                                                ConversationPane(
+                                                                    current,
+                                                                    conversation,
+                                                                    back.takeIf { !wide },
+                                                                    nextRequest,
+                                                                    toggle,
+                                                                    all.size > 1,
+                                                                    { openSession(current, it) },
+                                                                ) {
+                                                                    over = it
+                                                                }
+                                                        else ->
+                                                            key(
+                                                                current.entry.id,
+                                                                current.sessions.made,
+                                                            ) {
+                                                                when {
+                                                                    route == STARTING ->
+                                                                        StartingPane(
+                                                                            current,
+                                                                            current.sessions,
+                                                                            back,
+                                                                        )
+                                                                    route == FILES ->
+                                                                        if (opened != null)
+                                                                            FilesRoute(
+                                                                                current,
+                                                                                current.sessions,
+                                                                                opened,
+                                                                                over == route &&
+                                                                                    place ==
+                                                                                        Place
+                                                                                            .SESSIONS,
+                                                                                back,
+                                                                            )
+                                                                    route == TERMINAL ->
+                                                                        if (opened != null)
+                                                                            TerminalRoute(
+                                                                                current,
+                                                                                current.sessions,
+                                                                                opened,
+                                                                                over == route &&
+                                                                                    place ==
+                                                                                        Place
+                                                                                            .SESSIONS,
+                                                                                back,
+                                                                            )
+                                                                    route == BROWSER ->
+                                                                        if (opened != null)
+                                                                            BrowserRoute(
+                                                                                current.sessions,
+                                                                                opened,
+                                                                                over == route &&
+                                                                                    place ==
+                                                                                        Place
+                                                                                            .SESSIONS,
+                                                                                back,
+                                                                            )
+                                                                    route == DEVICE ->
+                                                                        if (opened != null)
+                                                                            DeviceRoute(
+                                                                                current,
+                                                                                current.sessions,
+                                                                                opened,
+                                                                                over == route &&
+                                                                                    place ==
+                                                                                        Place
+                                                                                            .SESSIONS,
+                                                                                beside = false,
+                                                                                back,
+                                                                            )
+                                                                    route == OVERVIEW ||
+                                                                        route == CHANGE_PROJECT ->
+                                                                        if (opened != null)
+                                                                            OverChat(
+                                                                                route,
+                                                                                current.source(),
+                                                                                opened,
+                                                                                back,
+                                                                                {
+                                                                                    openSession(
+                                                                                        current,
+                                                                                        it,
+                                                                                    )
+                                                                                },
+                                                                            ) {
+                                                                                over = it
+                                                                            }
+                                                                    conversation != null ->
+                                                                        ConversationPane(
+                                                                            current,
+                                                                            conversation,
+                                                                            back.takeIf { !wide },
+                                                                            nextRequest,
+                                                                            toggle,
+                                                                            all.size > 1,
+                                                                            {
+                                                                                openSession(
+                                                                                    current,
+                                                                                    it,
+                                                                                )
+                                                                            },
+                                                                        ) {
+                                                                            over = it
+                                                                        }
+                                                                }
+                                                            }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    val current = machine
+                                    if (withDevice && current != null && sessions != null)
+                                        Box(
+                                            Modifier.width(
+                                                (this@BoxWithConstraints.maxWidth -
+                                                    if (sessionList) split.offset()
+                                                    else railWidth) * DEVICE_SHARE
+                                            )
+                                        ) {
+                                            CompositionLocalProvider(
+                                                LocalGround provides Ground.CARD
+                                            ) {
+                                                key(sessions, opened) {
+                                                    DeviceRoute(
+                                                        current,
+                                                        sessions,
+                                                        opened,
+                                                        active = true,
+                                                        beside = true,
+                                                    ) {
+                                                        over = null
+                                                    }
+                                                }
+                                            }
+                                        }
+                                }
+                                if (sessionList && split.mounted) SessionGrip(split)
+                                val barShown = placed(stack.last())
+                                val barAlpha =
+                                    animateFloatAsState(
+                                        if (barShown) 1f else 0f,
+                                        tween(if (barShown) BAR_IN else BAR_OUT),
+                                    )
+                                val barDrawn by remember { derivedStateOf { barAlpha.value > 0f } }
+                                if (barShown || barDrawn && !wide)
+                                    PlaceBar(
+                                        frame,
+                                        Modifier.align(Alignment.BottomCenter)
+                                            .graphicsLayer { alpha = barAlpha.value }
+                                            .then(
+                                                if (stack.last() in tabRoots) Modifier.opens(sheet)
+                                                else Modifier
+                                            )
+                                            .then(
+                                                if (barShown) Modifier
+                                                else Modifier.clearAndSetSemantics {}
+                                            )
+                                            .onSizeChanged {
+                                                barHeight = with(density) { it.height.toDp() }
+                                            },
+                                    )
+                                FloatingLines(floating, if (barShown) barHeight else 0.dp) {
+                                    for (choice in all) choice.sessions?.let { UndoLine(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+            if (all != null) dialogs.Show(shell, all)
+            val conversation = session
+            if (currentMachine != null && conversation != null && bare())
+                SessionLinks(currentMachine, conversation) { openLink(currentMachine, it) }
+            all?.find { it.entry.id == identified }?.let { IdentitySheet(it) { identified = null } }
+            for (machine in all.orEmpty()) key(machine.entry.id) {
+                machine.sessions?.let {
+                    GitHubSignInDialog(it.gitHub, machine.name)
+                    McpKeySheet(it)
+                    McpSignInDialog(it)
+                }
+                machine.sessions?.pictures?.let { store ->
+                    store.viewing?.let { key(it) { PictureViewer(store, it) } }
+                }
+            }
+            PromptDialogs(shell.prompts, shell::expected)
+            val asked by shell.prompts.pending.collectAsState()
+            if (asked.isEmpty()) app?.others?.let { AccessDialog(it.answering) }
+        }
+    }
+}
+
+@Composable
+private fun StartPane(starter: Starter, next: HeaderAction?, toggle: (@Composable () -> Unit)?) {
+    Page(
+        "New session",
+        null,
+        actions = listOfNotNull(next),
+        leading = toggle,
+        bottom = starter.open,
+    ) {}
+}
+
+@Composable
+private fun HomeHint(empty: Boolean, next: HeaderAction?, toggle: (@Composable () -> Unit)?) {
+    Page(null, null, leading = toggle) {
+        Column(
+            Modifier.fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Quiet(
+                LineIcons.messagesSquare,
+                if (empty) "Your sessions appear here once a connection works."
+                else "Choose a session to read it here.",
+            )
+            if (next != null) key(next.key) { next.button(CircleShape) }
+        }
+    }
+}
+
+@Composable
+private fun SettingsPage(
+    page: String,
+    shell: Shell,
+    machines: List<Machine>,
+    machine: Machine?,
+    dialogs: ServerDialogs,
+    back: (() -> Unit)?,
+    leave: () -> Unit,
+    choose: @Composable () -> Unit,
+    pick: (String) -> Unit,
+    connect: (MachineEntry) -> Unit,
+    identify: (String) -> Unit,
+    open: (String) -> Unit,
+    show: (String) -> Unit,
+    edited: () -> Unit,
+    connections: @Composable (back: (() -> Unit)?) -> Unit,
+    hub: HubOwner?,
+    notifications: @Composable () -> Unit,
+    diagnostics: @Composable () -> Unit,
+    ready: @Composable (String) -> Unit,
+) {
+    when (page) {
+        "notifications" -> notifications()
+        "diagnostics" -> diagnostics()
+        "connections" -> connections(back)
+        "hub" ->
+            hub?.let { owner ->
+                HubPage(owner, machines, back, open, { connect(it.entry) }) {
+                    pick(it.entry.id)
+                    open("mcp")
+                }
+            }
+        "key" -> PhoneKeyScreen(shell.keys, back)
+        "appearance" -> AppearancePage(back)
+        "new-sessions" -> NewSessionsPage(machine, machines, pick, back)
+        "worktrees" -> WorktreesPage(machine, machines, pick, back)
+        "mcp" -> McpPage(machine, machines, pick, back, open)
+        "projects" -> if (machine != null) ProjectsScreen(machine, machines, pick, back, leave)
+        "about" -> AboutPage(machines, back, open)
+        NOTES -> WhatsNewPage(leave)
+        REPORT -> ReportPage(machines, leave)
+        LICENCES -> LicencesPage(leave, open)
+        "lock" -> AppLockScreen(back)
+        "dictation" -> DictationPage(machine, machines, back)
+        "word-list" -> WordListPage(machine, machines, back)
+        "conversation" -> VoiceConversationPage(back)
+        "read-aloud" -> ReadAloudPage(machines, back)
+        "add",
+        "scan" ->
+            MachineForm(
+                shell,
+                machines,
+                null,
+                back,
+                { show(it.id) },
+                scan = page == "scan",
+                onEdited = edited,
+            )
+        else ->
+            if (page.startsWith(READY)) ready(page.removePrefix(READY))
+            else if (page.startsWith(LICENCE)) LicencePage(page.removePrefix(LICENCE), leave)
+            else if (page.startsWith(ADD_LISTED))
+                ListedForm(page.removePrefix(ADD_LISTED), shell, machines, back) { show(it.id) }
+            else if (machine != null)
+                key(machine.entry.id) {
+                    when (page.substringBefore('/')) {
+                        "connection" ->
+                            ConnectionPage(
+                                machine,
+                                dialogs,
+                                back,
+                                { connect(machine.entry) },
+                                { identify(machine.entry.id) },
+                                open,
+                                shell.keys,
+                            )
+                        "edit" ->
+                            MachineForm(
+                                shell,
+                                machines,
+                                machine,
+                                back,
+                                { show(it.id) },
+                                onEdited = edited,
+                            )
+                        "server" -> ServerScreen(machine, dialogs, back)
+                        MCP_ADD -> McpFormPage(machine, machines, null, back, leave)
+                        MCP_IMPORT -> McpImportPage(machine, machines, back, leave, open)
+                        MCP_EDIT ->
+                            McpFormPage(machine, machines, page.substringAfter('/'), back, leave)
+                        MCP_SERVER ->
+                            McpServerPage(
+                                machine,
+                                machines,
+                                page.substringAfter('/'),
+                                back,
+                                leave,
+                                open,
+                            )
+                        MCP_HUB ->
+                            McpOnHubPage(machine, machines, page.substringAfter('/'), back) {
+                                leave()
+                                pick(it.entry.id)
+                                open("$MCP_SERVER/${page.substringAfter('/')}")
+                            }
+                        MCP_TO_HUB ->
+                            McpToHubPage(machine, machines, page.substringAfter('/'), back, leave)
+                        "help" ->
+                            ConnectionHelpPage(machine, dialogs, back) { connect(machine.entry) }
+                        "agents" ->
+                            AgentsScreen(
+                                machine,
+                                back,
+                                choose,
+                                first = page.substringAfter('/', "").ifEmpty { null },
+                            )
+                    }
+                }
+            else if (page == "agents")
+                Page("Agents", back) {
+                    Quiet(LineIcons.bot, "Add a connection to see its agents.")
+                }
+    }
+}
+
+/** Moves the message box to the connection where a project was just made, with its text. */
+@Composable
+private fun StartWhereMade(machines: List<Machine>, starting: Machine?, move: (Machine) -> Unit) {
+    val current by rememberUpdatedState(starting)
+    for (machine in machines) key(machine.entry.id) {
+        val form = machine.sessions?.newSession
+        LaunchedEffect(form, form?.made) {
+            if (form?.made == null) return@LaunchedEffect
+            val before = current?.takeIf { it.entry.id != machine.entry.id }
+            for (other in machines) if (other !== machine) other.sessions?.newSession?.leaveMade()
+            before?.sessions?.newSession?.let {
+                if (!it.draft.empty) form.exchangeText(it, before.name)
+            }
+            move(machine)
+        }
+    }
+}
+
+/** The connection a new session starts on until the person chooses another. */
+@Composable
+private fun startingMachine(machines: List<Machine>, only: String?, selected: String?): Machine? {
+    val able = machines.mapNotNull { machine ->
+        val directory = key(machine.entry.id) { machine.directory() }
+        (machine to directory).takeIf {
+            directory.entities.values.any { it.data is EntityData.Project }
+        }
+    }
+    fun find(id: String?) = able.find { it.first.entry.id == id }
+    val chosen = able.find { (machine) ->
+        key(machine.entry.id) { machine.project.collectAsState().value } != null
+    }
+    return (chosen
+            ?: find(only)
+            ?: find(selected)
+            ?: able.maxByOrNull { (_, directory) ->
+                directory.entities.values.maxOfOrNull {
+                    (it.data as? EntityData.Session)?.lastActivity ?: 0
+                } ?: 0
+            })
+        ?.first
+}
+
+@Composable
+internal fun NotificationPermission(activity: MainActivity) {
+    val watch = activity.watch
+    val request =
+        rememberLauncherForActivityResult(remember { RequestPermission() }) {
+            activity.refreshNotifications()
+        }
+    val explain by watch.explain.collectAsState()
+    if (!explain) return
+    CoverConversation()
+    val dismiss = { watch.explain.value = false }
+    AlertDialog(
+        onDismissRequest = dismiss,
+        text = {
+            Text(
+                "Whaleshark can tell you when a session needs you or finishes, while the app is closed. Allow notifications?"
+            )
+        },
+        confirmButton = {
+            Action("Continue", "allow-notifications", look = Look.FILLED) {
+                dismiss()
+                watch.requested()
+                request.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        },
+        dismissButton = { Action("Not now", "skip-notifications", onClick = dismiss) },
+    )
+}

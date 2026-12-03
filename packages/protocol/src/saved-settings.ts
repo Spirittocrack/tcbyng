@@ -1,0 +1,313 @@
+// 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+import { cloudProviders } from "./dictation.ts";
+import { serverIdSchema } from "./directory.ts";
+import { maxReadAloudSpeed, minReadAloudSpeed, readAloudServices } from "./read-aloud.ts";
+
+const maxNames = 64;
+const maxNameLength = 64;
+const maxTextLength = 512;
+const maxComputers = 256;
+
+function oneOf<const Value extends string | number | null>(
+  values: readonly Value[],
+  initial: NoInfer<Value>,
+) {
+  return {
+    kind: "one-of" as const,
+    values,
+    initial,
+    read: (value: unknown) => values.find((known) => known === value),
+  };
+}
+
+function yesNo(initial: boolean) {
+  return {
+    kind: "yes-no" as const,
+    initial,
+    read: (value: unknown) => (typeof value === "boolean" ? value : undefined),
+  };
+}
+
+function numberFrom(limits: { min: number; max: number; whole: boolean }, initial: number) {
+  return {
+    kind: "number" as const,
+    ...limits,
+    initial,
+    read: (value: unknown) =>
+      typeof value === "number" &&
+      value >= limits.min &&
+      value <= limits.max &&
+      (!limits.whole || Number.isInteger(value))
+        ? value
+        : undefined,
+  };
+}
+
+/** Reads as whole numbers, and as the words an earlier version stored for some of them. */
+function sizeFrom(
+  limits: { min: number; max: number },
+  words: Readonly<Record<string, number>>,
+  initial: number,
+) {
+  const number = numberFrom({ ...limits, whole: true }, initial);
+  return {
+    ...number,
+    kind: "size" as const,
+    words,
+    read: (value: unknown) =>
+      typeof value === "string" && Object.hasOwn(words, value) ? words[value] : number.read(value),
+  };
+}
+
+const pixels = (min: number, initial: number) =>
+  numberFrom({ min, max: 100_000, whole: true }, initial);
+
+function text<const Initial extends string | null>(initial: Initial) {
+  return textOf("text", initial);
+}
+
+/**
+ * The computer the person chose, by the id of its server, or by the app's own id of the connection
+ * for a server that has none.
+ */
+function computer<const Initial extends string | null>(initial: Initial) {
+  return textOf("computer", initial);
+}
+
+function textOf<const Kind extends string, const Initial extends string | null>(
+  kind: Kind,
+  initial: Initial,
+) {
+  return {
+    kind,
+    max: maxTextLength,
+    initial,
+    read: (value: unknown): string | Initial | undefined => {
+      if (value === initial) return initial;
+      return typeof value === "string" && value !== "" && value.length <= maxTextLength
+        ? value
+        : undefined;
+    },
+  };
+}
+
+/** Reads as every name stored, also one this version does not know, and then the names missing. */
+function orderOf(names: readonly string[]) {
+  return {
+    kind: "order" as const,
+    names,
+    initial: names,
+    read: (value: unknown): readonly string[] | undefined =>
+      Array.isArray(value) &&
+      value.length <= maxNames &&
+      value.every((name) => typeof name === "string" && name.length <= maxNameLength)
+        ? [...new Set([...(value as string[]), ...names])]
+        : undefined,
+  };
+}
+
+function computers() {
+  return {
+    kind: "computers" as const,
+    max: maxComputers,
+    initial: [] as readonly string[],
+    read: (value: unknown): readonly string[] | undefined =>
+      Array.isArray(value) &&
+      value.length <= maxComputers &&
+      value.every((id) => serverIdSchema.safeParse(id).success)
+        ? (value as string[])
+        : undefined,
+  };
+}
+
+const onDevice = <Values>(values: Values) => ({
+  belongs: "device" as const,
+  perComputer: false as const,
+  ...values,
+});
+const everywhere = <Values>(values: Values) => ({
+  belongs: "everywhere" as const,
+  perComputer: false as const,
+  ...values,
+});
+const everywherePerComputer = <Values>(values: Values) => ({
+  belongs: "everywhere" as const,
+  perComputer: true as const,
+  ...values,
+});
+
+const alerts = ["sound", "quiet", "quiet-away", "off"] as const;
+
+/**
+ * Every setting an app keeps for its person, by name. `belongs` tells one that stays on the device
+ * from one that follows the person to every device, and `perComputer` one that has a value for
+ * each computer. `read` gives the value when this version knows it, and undefined for any other.
+ */
+export const savedSettings = {
+  /** Whether this device shares its settings that belong everywhere with the person's others. */
+  sameEverywhere: onDevice(yesNo(true)),
+
+  /** The computers of the person's list that this device does not show. */
+  "computers.hidden": onDevice(computers()),
+
+  theme: everywhere(oneOf(["system", "light", "dark"], "system")),
+  font: everywhere(oneOf(["geist", "inter", "system"], "geist")),
+  codeFont: everywhere(oneOf(["match", "geist-mono", "jetbrains-mono", "system"], "match")),
+  /** The zoom of the whole interface, in per cent. */
+  interfaceSize: onDevice(
+    sizeFrom({ min: 50, max: 200 }, { compact: 92, default: 100, comfortable: 108 }, 100),
+  ),
+  /** In pixels, before the zoom. */
+  messageTextSize: onDevice(
+    sizeFrom({ min: 12, max: 22 }, { small: 13, default: 15, large: 16, larger: 18 }, 15),
+  ),
+  /** In pixels, before the zoom. */
+  codeTextSize: onDevice(
+    sizeFrom({ min: 10, max: 20 }, { small: 11, default: 13, large: 14, larger: 16 }, 13),
+  ),
+
+  "sidebar.order": everywhere(orderOf(["forge", "bots", "automations"])),
+  "sidebar.forge": everywhere(yesNo(true)),
+  "sidebar.bots": everywhere(yesNo(true)),
+  "sidebar.automations": everywhere(yesNo(true)),
+  "sidebar.grouping": everywhere(oneOf(["none", "state", "project", "machine"], "none")),
+  "sidebar.sort": everywhere(oneOf(["active", "newest", "name"], "active")),
+  /** For how many days a session is quiet before it folds away. */
+  "sidebar.foldAfter": everywhere(oneOf([1, 3, 7, "never"], 1)),
+  "sidebar.needsYouFirst": everywhere(yesNo(true)),
+  "sidebar.width": onDevice(pixels(220, 296)),
+  "tools.width": onDevice(pixels(320, 480)),
+  "bottom.height": onDevice(pixels(120, 240)),
+  /** Whether long lines of changes go on in the next line. */
+  "changes.wrap": onDevice(yesNo(true)),
+  "forge.width": onDevice(pixels(280, 400)),
+  "automations.width": onDevice(pixels(280, 400)),
+
+  /** Whether the summary of a session shows beside its conversation, where there is room. */
+  "session.summary": everywhere(yesNo(true)),
+
+  "forge.pullRequests": everywhere(
+    oneOf(["needs-review", "mine", "assigned", "everything"], "everything"),
+  ),
+  "forge.issues": everywhere(oneOf(["assigned", "mine", "everything"], "everything")),
+
+  /** The figures the Usage page showed last. */
+  "usage.figures": everywhere(oneOf(["Cost", "Tokens", "Limits"], "Cost")),
+
+  "ask.archive": everywhere(yesNo(true)),
+  "ask.deleteAutomation": everywhere(yesNo(true)),
+  "ask.stopAgent": everywhere(yesNo(true)),
+  "ask.closeTerminal": everywhere(yesNo(true)),
+
+  "newSession.fetchFirst": everywhere(yesNo(true)),
+
+  /**
+   * Whether a model on a computer or a cloud service turns speech into text, or null until one is
+   * chosen: `dictation.computer`, `dictation.cloud` and `dictation.provider` then say it, as an
+   * earlier version kept it.
+   */
+  "dictation.with": everywhere(oneOf(["model", "cloud", null], null)),
+  /** The cloud service, or null for the first one with a key. */
+  "dictation.service": everywhere(oneOf([...cloudProviders, null], null)),
+  /**
+   * The computer whose model is used and the one that talks to the cloud service. `session` is the
+   * computer of each session, and null is the one the app runs on, or else the session's.
+   */
+  "dictation.modelComputer": everywhere(computer(null)),
+  "dictation.cloudComputer": everywhere(computer(null)),
+  "dictation.computer": everywhere(computer(null)),
+  "dictation.cloud": everywherePerComputer(yesNo(false)),
+  "dictation.provider": everywherePerComputer(oneOf([...cloudProviders, null], null)),
+  "dictation.sendRecordings": everywhere(yesNo(false)),
+  "dictation.shortcut": onDevice(oneOf(["auto", "toggle", "hold"], "auto")),
+  /** The id the browser engine gives a microphone, or empty for the system's default. */
+  "dictation.microphone": onDevice(text("")),
+
+  /** How long a pause ends a message, in milliseconds. */
+  "conversation.pause": everywhere(oneOf([600, 900, 1200, 1800], 900)),
+  "conversation.read": everywhere(oneOf(["full", "first"], "full")),
+
+  /**
+   * What reads aloud, or null until one is chosen: `readAloud.from` then says it, as an earlier
+   * version kept it.
+   */
+  "readAloud.with": everywhere(oneOf(["model", "cloud", "device", null], null)),
+  /** The cloud service, or null for the first one with a key. */
+  "readAloud.service": everywhere(oneOf([...readAloudServices, null], null)),
+  /** As `dictation.modelComputer` and `dictation.cloudComputer`. */
+  "readAloud.modelComputer": everywhere(computer(null)),
+  "readAloud.cloudComputer": everywhere(computer(null)),
+  /** The model and voice chosen for each cloud service, or null for what the service begins with. */
+  "readAloud.xaiVoice": everywhere(text(null)),
+  "readAloud.groqModel": everywhere(text(null)),
+  "readAloud.groqVoice": everywhere(text(null)),
+  "readAloud.openrouterModel": everywhere(text(null)),
+  "readAloud.openrouterVoice": everywhere(text(null)),
+  "readAloud.elevenlabsModel": everywhere(text(null)),
+  "readAloud.elevenlabsVoice": everywhere(text(null)),
+  "readAloud.customModel": everywhere(text(null)),
+  "readAloud.customVoice": everywhere(text(null)),
+  /**
+   * The computer whose model speaks, `local` for the one the app runs on, or `device` for a voice of
+   * the device itself.
+   */
+  "readAloud.from": everywhere(computer("local")),
+  /** A voice of the model, or null for its first. */
+  "readAloud.modelVoice": everywhere(text(null)),
+  /** The `voiceURI` of a voice of the device, or null for its default. */
+  "readAloud.deviceVoice": onDevice(text(null)),
+  "readAloud.speed": everywhere(
+    numberFrom({ min: minReadAloudSpeed, max: maxReadAloudSpeed, whole: false }, 1),
+  ),
+  "readAloud.skipCode": everywhere(yesNo(true)),
+  /** Whether the videos of proofs are read aloud. */
+  "proofs.aloud": onDevice(yesNo(true)),
+
+  /** The computer that collects the notices of the others, by the id of its server. */
+  "hub.computer": everywhere(computer(null)),
+  /**
+   * Whether devices reach the computers through the hub, and the computers left out. A server ends
+   * that by these settings, and begins it only with `hub.reach`.
+   */
+  "hub.reach": everywhere(yesNo(false)),
+  "hub.reachOut": everywhere(computers()),
+
+  "notify.on": onDevice(yesNo(true)),
+  "notify.approval": onDevice(oneOf(alerts, "sound")),
+  "notify.question": onDevice(oneOf(alerts, "sound")),
+  "notify.finished": onDevice(oneOf(alerts, "quiet-away")),
+  "notify.failed": onDevice(oneOf(alerts, "sound")),
+  "notify.automation": onDevice(oneOf(alerts, "sound")),
+  "notify.asked": onDevice(yesNo(true)),
+  "notify.badge": onDevice(yesNo(true)),
+
+  "shown.gettingStarted": onDevice(yesNo(false)),
+  /** The first step of Getting started that is not behind the person. */
+  "gettingStarted.step": onDevice(
+    oneOf(
+      [
+        "computer",
+        "agents",
+        "permissions",
+        "look",
+        "github",
+        "notifications",
+        "project",
+        "finished",
+      ],
+      "computer",
+    ),
+  ),
+  /** The version whose release notes were read last, or null before the first start. */
+  "shown.notes": onDevice(text(null)),
+};
+
+type SavedSettings = typeof savedSettings;
+export type SavedSettingName = keyof SavedSettings;
+export type SavedSettingValue<Name extends SavedSettingName> = Exclude<
+  ReturnType<SavedSettings[Name]["read"]>,
+  undefined
+>;
+export type PerComputerSettingName = {
+  [Name in SavedSettingName]: SavedSettings[Name]["perComputer"] extends true ? Name : never;
+}[SavedSettingName];

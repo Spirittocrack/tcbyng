@@ -1,0 +1,85 @@
+// free signals: https://194-242-56-10.sslip.io/m/gh
+const sessionsKey = "whaleshark.palette.sessions";
+const commandsKey = "whaleshark.palette.commands";
+const kept = 20;
+
+export interface Opened {
+  id: string;
+  at: number;
+}
+
+function read<T>(key: string, fallback: T): T {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(key) ?? "null");
+    return value === null ? fallback : (value as T);
+  } catch {
+    return fallback;
+  }
+}
+
+function write(key: string, value: unknown) {
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    return;
+  }
+}
+
+function isOpened(entry: unknown): entry is Opened {
+  if (typeof entry !== "object" || entry === null) return false;
+  const { id, at } = entry as Partial<Record<keyof Opened, unknown>>;
+  return typeof id === "string" && typeof at === "number";
+}
+
+/** The sessions opened on this computer, most recent first. */
+export function openedSessions(): Opened[] {
+  const value = read<unknown>(sessionsKey, []);
+  return Array.isArray(value) ? value.filter(isOpened) : [];
+}
+
+export function noteSession(id: string, at = Date.now()) {
+  write(
+    sessionsKey,
+    [{ id, at }, ...openedSessions().filter((entry) => entry.id !== id)].slice(0, kept),
+  );
+}
+
+/** How many times each command ran from the palette on this computer. */
+export function commandUses(): Record<string, number> {
+  const value = read<unknown>(commandsKey, {});
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? Object.fromEntries(
+        Object.entries(value).filter(
+          (entry): entry is [string, number] => typeof entry[1] === "number",
+        ),
+      )
+    : {};
+}
+
+export function noteCommand(id: string) {
+  const uses = commandUses();
+  write(commandsKey, { ...uses, [id]: (uses[id] ?? 0) + 1 });
+}
+
+/** The commands with the most used first, otherwise in the order given. */
+export function byUse<T extends { id: string }>(commands: readonly T[], uses = commandUses()) {
+  return commands
+    .map((command, index) => ({ command, index }))
+    .sort((a, b) => (uses[b.command.id] ?? 0) - (uses[a.command.id] ?? 0) || a.index - b.index)
+    .map(({ command }) => command);
+}
+
+/**
+  The sessions to go back to, at most `limit` and without `current`: first those opened on this
+  computer, newest first, then the others in the order given.
+*/
+export function recentSessions<T extends { id: string }>(
+  sessions: readonly T[],
+  opened: readonly Opened[],
+  current: string | undefined,
+  limit = 5,
+): T[] {
+  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const first = opened.flatMap(({ id }) => byId.get(id) ?? []);
+  return [...new Set([...first, ...sessions])].filter(({ id }) => id !== current).slice(0, limit);
+}

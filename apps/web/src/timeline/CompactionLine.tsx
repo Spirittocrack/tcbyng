@@ -1,0 +1,84 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import { Shrink } from "lucide-react";
+import { count } from "../ui/count";
+import { cut } from "../ui/cut";
+import { DisclosureButton, useDisclosure } from "./Disclosure";
+import { Revealed } from "../ui/Revealed";
+import type { Compaction, CompactionStatus } from "./model";
+import { StatusIcon } from "./ToolLine";
+
+export const errorLimit = 2000;
+
+const words: Record<CompactionStatus, string> = {
+  running: "Compacting the conversation",
+  done: "Compacted the conversation",
+  failed: "Compaction failed",
+  cancelled: "Compaction cancelled",
+};
+
+export function tokensChange(item: Compaction): string | null {
+  if (item.status !== "done" || item.tokensBefore === null || item.tokensAfter === null) {
+    return null;
+  }
+  return `${count(item.tokensBefore)} → ${count(item.tokensAfter)} tokens`;
+}
+
+function Icon({ status }: { status: CompactionStatus }) {
+  if (status !== "done") return <StatusIcon status={status === "running" ? "running" : status} />;
+  return (
+    <span
+      aria-hidden
+      className="inline-flex shrink-0 text-muted [&_svg]:size-3.5 [&_svg]:shrink-0 [&_svg]:stroke-[2]"
+    >
+      <Shrink data-status="done" />
+    </span>
+  );
+}
+
+export function CompactionLine({ item }: { item: Compaction }) {
+  const { open, trigger, panel } = useDisclosure();
+  const text = `${words[item.status]}${item.automatic ? " automatically" : ""}`;
+  const change = tokensChange(item);
+  const name = change ? `${text}, ${change}` : text;
+
+  const row = (
+    <>
+      <Icon status={item.status} />
+      <span data-words className="min-w-0 truncate text-muted">
+        {text}
+      </span>
+      {change ? (
+        <span data-tokens className="shrink-0 text-small text-muted">
+          {change}
+        </span>
+      ) : null}
+    </>
+  );
+  const rowClass = "flex h-7 w-full min-w-0 items-center gap-2 rounded-row px-1.5 text-small";
+
+  return (
+    <article className="-mx-1.5 min-w-0">
+      {item.status === "failed" ? (
+        <>
+          <DisclosureButton {...trigger} arrow={false} aria-label={name} className={rowClass}>
+            {row}
+          </DisclosureButton>
+          <div {...panel} className="px-1.5">
+            {open ? (
+              <p className="mt-1 text-small whitespace-pre-wrap text-muted wrap-anywhere">
+                <Revealed text={cut(item.error, errorLimit)} />
+              </p>
+            ) : null}
+          </div>
+        </>
+      ) : (
+        <div className={rowClass}>
+          <span className="sr-only">{name}</span>
+          <span aria-hidden className="contents">
+            {row}
+          </span>
+        </div>
+      )}
+    </article>
+  );
+}

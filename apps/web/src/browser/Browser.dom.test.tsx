@@ -1,0 +1,570 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { beforeEach, expect, onTestFinished, test, vi } from "vite-plus/test";
+import { setupUser, useFastClock } from "../test/fast-clock";
+import { commandById, runCommand } from "../commands/registry";
+import { SetupProvider } from "../connection";
+import { readDesktop } from "../desktop/desktop";
+import { showView } from "../history/history";
+import { MachinesProvider } from "../machines";
+import { createWorkspace, type Workspace } from "../machines/workspace";
+import { SourceProvider, useSourceState } from "../sessions";
+import { showToolsTab } from "../shell/tools-tab";
+import { deferred } from "../test/agents";
+import { renderApp } from "../test/app";
+import { TooltipProvider } from "../ui/Tooltip";
+import { Browser } from "./Browser";
+import { reasons, type Snapshot } from "./desktop";
+
+beforeEach(useFastClock);
+
+const target = { machine: "000000000001", session: "s01", route: 1 };
+const row = {
+  id: 1,
+  remote: 80,
+  local: 42368,
+  generation: 2,
+  state: "open",
+  reason: null,
+} as const;
+const snapshot: Snapshot = {
+  ...target,
+  name: "build",
+  revision: 1,
+  connection: 1,
+  reason: null,
+  limit: null,
+  windows: true,
+  rows: [row],
+};
+const button = (name: string) => screen.getByRole<HTMLButtonElement>("button", { name });
+const forward = () => button("Forward a port");
+const input = () => screen.getByRole("textbox", { name: "Remote port" });
+async function start(browser?: unknown, session = target.session) {
+  const workspace = createWorkspace({});
+  const app = renderApp({ desktop: readDesktop({ browser }), workspace });
+  const command = commandById("browser.show");
+  expect(command.shortcut).toBeUndefined();
+  expect(command.available()).toBe(false);
+  await waitFor(() => expect(workspace.source.getState()?.sessions.length).toBeGreaterThan(0));
+  act(() => showView({ kind: "session", id: target.machine + "/" + session }));
+  act(() => {
+    expect(runCommand(command)).toBe(true);
+  });
+  await screen.findByRole("tab", { name: "Browser", selected: true });
+  return { ...app, workspace };
+}
+
+function PaneOf({ id }: { id: string }) {
+  const state = useSourceState();
+  return <Browser session={state?.sessions.find((session) => session.id === id) ?? null} />;
+}
+
+const paneOf = (workspace: Workspace, browser: unknown, session: string) => (
+  <SourceProvider source={workspace.source}>
+    <MachinesProvider store={workspace.store}>
+      <SetupProvider desktop={readDesktop({ browser })}>
+        <TooltipProvider>
+          <SourceProvider source={workspace.source.forMachine!(target.machine)}>
+            <PaneOf id={target.machine + "/" + session} />
+          </SourceProvider>
+        </TooltipProvider>
+      </SetupProvider>
+    </MachinesProvider>
+  </SourceProvider>
+);
+
+/** The pane alone, for what does not need the rest of the app. */
+async function startPane(browser?: unknown, session = target.session) {
+  const workspace = createWorkspace({});
+  onTestFinished(() => workspace.close());
+  onTestFinished(workspace.store.start());
+  const pane = paneOf(workspace, browser, session);
+  const { unmount } = render(pane);
+  await screen.findByRole("textbox", { name: "Browser address" });
+  const openAgain = () => {
+    unmount();
+    render(pane);
+  };
+  return { user: setupUser(), openAgain };
+}
+
+async function openForward() {
+  const { user } = await startPane();
+  await waitFor(() => expect(forward().disabled).toBe(false));
+  await user.click(forward());
+  await waitFor(() => expect(document.activeElement).toBe(input()));
+  return user;
+}
+
+test("the dialog for a forward says who can open it and gives the focus back on Escape", async () => {
+  const user = await openForward();
+  expect(screen.getByRole("dialog", { name: "Forward a port" }).textContent).toContain(
+    "another account",
+  );
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(document.activeElement).toBe(forward()));
+});
+
+test("the dialog for a forward refuses what is no port", async () => {
+  const user = await openForward();
+  for (const value of ["0", "65536", "１２", "1.2"]) {
+    fireEvent.change(input(), { target: { value } });
+    await user.keyboard("{Enter}");
+    expect(input().getAttribute("aria-invalid")).toBe("true");
+  }
+});
+
+test("a port of the session is forwarded, opened and closed", async () => {
+  const { user, openAgain } = await startPane();
+  await waitFor(() => expect(forward().disabled).toBe(false));
+  await user.click(forward());
+  await user.type(input(), "05173{Enter}");
+  expect(await screen.findByText(/build-linux:5173 → 127.0.0.1:5173/)).toBeTruthy();
+  await user.click(button("Open in browser for port 5173"));
+  openAgain();
+  await user.click(await screen.findByRole("button", { name: "Close port 5173" }));
+  await waitFor(() => expect(screen.queryByText(/127.0.0.1:5173/)).toBeNull());
+});
+
+test("no port is forwarded for a session of this computer, nor without a session", async () => {
+  const { source } = await start();
+  const local = source.getState()!.sessions.find((s) => s.machine === "local")!;
+  act(() => showView({ kind: "session", id: local.id }));
+  act(() => showToolsTab("browser"));
+  expect(screen.getByText(/need no forwarding/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Forward a port" })).toBeNull();
+  act(() => showView({ kind: "new" }));
+  act(() => showToolsTab("browser"));
+  expect(screen.getByText("Open a session to forward a port.")).toBeTruthy();
+});
+
+test("a new revision wins over a late snapshot and every action stays bound to the displayed record", async () => {
+  const first = deferred<Snapshot>();
+  let notify!: (revision: number) => void;
+  let current = { ...snapshot, revision: 2 };
+  const request = vi
+    .fn(async (args: { action: string }) => (args.action === "list" ? current : 1))
+    .mockReturnValueOnce(first.promise);
+  const { user } = await startPane({
+    request,
+    onChange: (fn: typeof notify) => {
+      notify = fn;
+    },
+  });
+  await act(async () => notify(2));
+  await act(async () => first.resolve({ ...snapshot, rows: [] }));
+  await user.click(button("Open in browser for port 80"));
+  expect(request).toHaveBeenLastCalledWith({ ...target, action: "open", id: 1, generation: 2 });
+  await user.click(forward());
+  expect(screen.getByRole("dialog", { name: "Forward a port" }).textContent).toContain(
+    "SSH rules there",
+  );
+  await user.type(input(), "65535{Enter}");
+  expect(request).toHaveBeenLastCalledWith({
+    ...target,
+    action: "create",
+    remote: 65535,
+    connection: 1,
+  });
+  for (const state of ["starting", "waiting", "failed"] as const) {
+    current = {
+      ...current,
+      revision: current.revision + 1,
+      rows: [{ ...row, state, generation: null, reason: state === "failed" ? "bind" : null }],
+    };
+    await act(async () => notify(current.revision));
+    expect(button("Open in browser for port 80").disabled).toBe(true);
+    expect(button("Close port 80").disabled).toBe(false);
+  }
+  await user.click(button("Retry port 80"));
+  expect(request).toHaveBeenLastCalledWith({ ...target, action: "retry", id: 1, connection: 1 });
+  for (const reason of ["forwarding_disabled", "offline"] as const) {
+    current = {
+      ...current,
+      revision: current.revision + 1,
+      reason,
+      connection: reason === "offline" ? null : 1,
+    };
+    await act(async () => notify(current.revision));
+    expect(screen.getByText(reasons[reason])).toBeTruthy();
+    expect(forward().disabled).toBe(true);
+    expect(button("Retry port 80").disabled).toBe(true);
+  }
+  await user.click(button("Close port 80"));
+  expect(request).toHaveBeenLastCalledWith({ ...target, action: "close", id: 1 });
+});
+
+test("the desktop reader rejects malformed records, revisions, actions and mixed targets", async () => {
+  expect(readDesktop({ browser: {} }).browser).toBeUndefined();
+  let notify!: (n: unknown) => void;
+  const request = vi.fn(async (): Promise<unknown> => snapshot);
+  const browser = readDesktop({
+    browser: {
+      request,
+      onChange: (fn: typeof notify) => {
+        notify = fn;
+      },
+    },
+  }).browser!;
+  const changed = vi.fn();
+  browser.onChange(changed);
+  for (const bad of [0, -1, 1.5, Infinity, Number.MAX_SAFE_INTEGER + 1, null, {}]) notify(bad);
+  notify(2);
+  expect(changed).toHaveBeenCalledExactlyOnceWith(2);
+  for (const patch of [
+    { machine: "locals" },
+    { session: "" },
+    { session: "x".repeat(201) },
+    { machine: "0123456789aA" },
+    { route: 0 },
+  ]) {
+    expect(await browser.list({ ...target, ...patch })).toBeUndefined();
+  }
+  expect(
+    await browser.act(target, { action: "create", connection: 1, remote: 65536 }),
+  ).toBeUndefined();
+  expect(request).not.toHaveBeenCalled();
+  const max = { ...target, session: "/" + "🐋".repeat(199) };
+  request.mockResolvedValueOnce({ ...snapshot, ...max, name: "🐋".repeat(64) });
+  expect(await browser.list(max)).toBeTruthy();
+  for (const patch of [
+    { machine: "local" },
+    { session: "other" },
+    { route: 2 },
+    { revision: 0 },
+    { connection: 1.5 },
+    { windows: 0 },
+    { reason: "wrong" },
+    { name: "x".repeat(65) },
+    { name: "x\n" },
+    { url: "https://example.invalid" },
+    { limit: "other" },
+    { rows: [row, row] },
+    ...[
+      { id: 0 },
+      { local: 1023 },
+      { local: 65536 },
+      { generation: null },
+      { remote: -1 },
+      { state: "closed" },
+      { reason: "update" },
+      { bytes: [] },
+    ].map((change) => ({ rows: [{ ...row, ...change }] })),
+  ]) {
+    request.mockResolvedValueOnce({ ...snapshot, ...patch });
+    expect(await browser.list(target)).toBeUndefined();
+  }
+});
+
+const views = { machine: target.machine, route: 1, session: "s05" };
+const shown = {
+  ...views,
+  view: 2,
+  load: 3,
+  state: "loaded",
+  address: "http://127.0.0.1:42368/a#b",
+  title: "Shop",
+  back: true,
+  forward: true,
+};
+const cmd = (action: string) => ({ ...views, action, view: 2, load: 3 });
+const addressField = () =>
+  screen.getByRole<HTMLInputElement>("textbox", { name: "Browser address" });
+
+async function startView(begin: typeof startPane | typeof start = startPane) {
+  let notify!: (event: unknown) => void;
+  const request = vi.fn(async (args: { action: string }) =>
+    args.action === "list" ? { ...snapshot, ...views } : args.action === "load",
+  );
+  const { user } = await begin(
+    {
+      request,
+      onChange: () => {},
+      onView(fn: typeof notify) {
+        notify = fn;
+      },
+    },
+    views.session,
+  );
+  const emit = (event: unknown) => act(() => notify(event));
+  return { user, request, emit, field: addressField() };
+}
+
+test("the toolbar is off without a page, and shows a page's title with its hidden characters marked", async () => {
+  const { user, request, emit, field } = await startView();
+  expect(button("Reload").disabled).toBe(true);
+  expect(button("Focus browser").disabled).toBe(true);
+  expect(button("Close browser").disabled).toBe(true);
+  await user.type(field, "80{Enter}");
+  expect(request).toHaveBeenCalledWith({ ...views, action: "load", connection: 1, text: "80" });
+  emit({ ...shown, title: "<b>hello</b>\u202e\x07" });
+  expect(field.value).toBe(shown.address);
+  expect(document.querySelector('[data-hidden-character="U+202E"]')).toBeTruthy();
+  expect(document.querySelector('[data-hidden-character="U+0007"]')).toBeTruthy();
+});
+
+test("trusted toolbar keeps the committed address through edits, a refused address and a late event", async () => {
+  const { user, emit, field } = await startView();
+  emit(shown);
+  await user.clear(field);
+  await user.type(field, "test");
+  expect(screen.getByText(shown.address)).toBeTruthy();
+  await user.keyboard("{Escape}");
+  expect(field.value).toBe(shown.address);
+  const long = "a".repeat(2049);
+  fireEvent.change(field, { target: { value: long } });
+  await user.keyboard("{Enter}");
+  expect(field.value).toBe(long);
+  expect(await screen.findByText("This pane opens only the selected dev server.")).toBeTruthy();
+  emit({ ...shown, load: 1, title: "stale" });
+  expect(screen.queryByText("stale")).toBeNull();
+});
+
+test("the keys and buttons of the toolbar act on the page that shows", async () => {
+  const { user, request, emit, field } = await startView();
+  emit(shown);
+  field.focus();
+  for (const [key, action] of [
+    ["{Alt>}{ArrowLeft}{/Alt}", "back"],
+    ["{Alt>}{ArrowRight}{/Alt}", "forward"],
+    ["{F5}", "reload"],
+    ["{Control>}r{/Control}", "reload"],
+  ] as const) {
+    request.mockClear();
+    await user.keyboard(key);
+    expect(request).toHaveBeenCalledWith(cmd(action));
+  }
+  request.mockClear();
+  fireEvent.keyDown(field, { key: "F5", repeat: true });
+  expect(request).not.toHaveBeenCalledWith(cmd("reload"));
+  await user.click(button("Focus browser"));
+  expect(request).toHaveBeenCalledWith(cmd("focus"));
+  emit({ ...shown, shortcut: "escape" });
+  expect(document.activeElement).toBe(field);
+  await user.click(button("Reload"));
+  await user.keyboard("{Control>}l{/Control}");
+  expect(document.activeElement).toBe(field);
+  await user.click(button("Close browser"));
+  expect(request).toHaveBeenCalledWith(cmd("dismiss"));
+});
+
+test("a dialog over the page takes its place, and its shortcuts wait until the dialog closes", async () => {
+  const { user, request, emit, field } = await startView(start);
+  emit(shown);
+  field.focus();
+  await user.keyboard("{Control>}k{/Control}");
+  await waitFor(() => expect(request).toHaveBeenCalledWith({ ...cmd("place"), rect: null }));
+  request.mockClear();
+  emit({ ...shown, shortcut: 2 });
+  fireEvent.keyDown(field, { key: "F5" });
+  expect(request).not.toHaveBeenCalledWith(cmd("reload"));
+  await user.keyboard("{Escape}");
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  await user.click(button("Close browser"));
+  expect(request).toHaveBeenCalledWith(cmd("dismiss"));
+});
+
+const empty = { ...shown, view: 1, title: "", address: "", back: false, forward: false };
+
+test("the address stays while its page loads and when it does not load, and Reload opens it again", async () => {
+  const { user, request, emit, field } = await startView();
+  await user.type(field, "localhost:4567{Enter}");
+  emit({ ...empty, load: 1, state: "loading" });
+  expect(field.value).toBe("localhost:4567");
+  expect(button("Reload").disabled).toBe(true);
+  emit({ ...empty, load: 2, state: "failed" });
+  expect(field.value).toBe("localhost:4567");
+  const load = { ...views, action: "load", connection: 1, text: "localhost:4567" };
+  request.mockClear();
+  await user.click(button("Reload"));
+  expect(request).toHaveBeenCalledWith(load);
+  request.mockClear();
+  field.focus();
+  await user.keyboard("{F5}");
+  expect(request).toHaveBeenCalledWith(load);
+});
+
+test("a new address stays while it loads, and gives way to the page that shows when it is blocked", async () => {
+  const { user, emit, field } = await startView();
+  const address = "http://127.0.0.1:4567/later";
+  emit({ ...empty, load: 3, state: "loaded", address });
+  emit({ ...empty, load: 4, state: "failed" });
+  expect(field.value).toBe(address);
+  emit({ ...empty, load: 5, state: "loaded", address });
+
+  const next = "localhost:4567/next";
+  await user.clear(field);
+  await user.type(field, next + "{Enter}");
+  emit({ ...empty, load: 6, state: "loading", address });
+  expect(field.value).toBe(next);
+  emit({ ...empty, load: 6, state: "blocked", address });
+  expect(field.value).toBe(address);
+
+  await user.click(button("Close browser"));
+  emit({ ...empty, load: 7, state: "empty" });
+  expect(field.value).toBe("");
+  expect(button("Reload").disabled).toBe(true);
+});
+
+test("spaces around a pasted address do not keep it from opening", async () => {
+  const request = vi.fn(async (args: { action: string }) =>
+    args.action === "list" ? snapshot : args.action === "load",
+  );
+  const { user } = await start({ request, onChange: () => {}, onView: () => {} });
+  const field = screen.getByRole<HTMLInputElement>("textbox", { name: "Browser address" });
+  await user.click(field);
+  await user.paste("  http://localhost:4567/a ");
+  await user.keyboard("{Enter}");
+  expect(request).toHaveBeenCalledWith({
+    ...target,
+    action: "load",
+    connection: 1,
+    text: "http://localhost:4567/a",
+  });
+  expect(field.value).toBe("http://localhost:4567/a");
+});
+
+test("view updates are scoped and bounded and hidden views cannot dispatch commands", async () => {
+  let emit!: (event: unknown) => void;
+  const request = vi.fn(async () => undefined);
+  const pane = readDesktop({
+    browser: {
+      request,
+      onChange: () => {},
+      onView(fn: typeof emit) {
+        emit = fn;
+      },
+    },
+  }).browser!.pane!;
+  const seen = vi.fn();
+  const off = pane.watch(target, [], seen);
+  const view = {
+    ...target,
+    view: 1,
+    load: 2,
+    state: "loaded",
+    address: "a".repeat(2048),
+    title: "🦈".repeat(120),
+    back: false,
+    forward: false,
+  };
+  for (const invalid of [
+    { view: 0 },
+    { machine: "local" },
+    { session: "other" },
+    { route: 4 },
+    { load: 1.2 },
+    { state: "toString" },
+    { address: view.address + "a" },
+    { title: view.title + "b" },
+    { title: "x".repeat(121) },
+    { shortcut: -1 },
+    { shortcut: "key" },
+    { forward: null },
+  ])
+    emit({ ...view, ...invalid });
+  expect(seen).not.toHaveBeenCalled();
+  emit(view);
+  off();
+  emit({ ...view, shortcut: 0 });
+  expect(seen).toHaveBeenCalledExactlyOnceWith(view);
+});
+
+test("a pending share can always be turned off and the renderer cannot choose a generation", async () => {
+  let emit!: (event: unknown) => void;
+  const request = vi.fn(async (args: { action: string }) =>
+    args.action === "list" ? snapshot : undefined,
+  );
+  const { user } = await startPane({
+    request,
+    onChange: () => {},
+    onView(fn: typeof emit) {
+      emit = fn;
+    },
+  });
+  const current = {
+    ...target,
+    view: 1,
+    load: 2,
+    state: "loaded",
+    title: "",
+    address: "http://127.0.0.1:5173/",
+    back: false,
+    forward: false,
+  };
+  const toggle = screen.getByRole("switch", { name: "Share with agent" });
+  act(() => emit(current));
+  expect(toggle.hasAttribute("data-disabled")).toBe(true);
+  expect(screen.getByText(/read visible text on this dev server/)).toBeTruthy();
+  act(() => emit({ ...current, sharing: "shared" }));
+  expect(screen.getByText("Shared with agent · read only")).toBeTruthy();
+  act(() => emit({ ...current, sharing: "starting" }));
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(toggle.hasAttribute("data-disabled")).toBe(false);
+  toggle.focus();
+  await user.keyboard(" ");
+  expect(request).toHaveBeenCalledWith({ ...target, action: "unshare", view: 1, load: 2 });
+  act(() => emit({ ...current, sharing: "failed" }));
+  expect(screen.getByText(/Could not start sharing/)).toBeTruthy();
+  act(() => emit({ ...current, sharing: "unknown" }));
+  expect(screen.getByText(/Could not start sharing/)).toBeTruthy();
+});
+
+test("sample sharing starts off, stays marked across tab switches until Space turns it off, and a change of mode or agent ends it for good", async () => {
+  const { user, workspace } = await start(undefined, "s06");
+  const toggle = () => screen.getByRole("switch", { name: "Share with agent" });
+  const address = () => screen.getByRole("textbox", { name: "Browser address" });
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  expect(toggle().hasAttribute("data-disabled")).toBe(true);
+  expect(screen.getByText(/Sample browser/)).toBeTruthy();
+  expect(
+    document.getElementById(toggle().getAttribute("aria-describedby")!)?.textContent,
+  ).toContain(
+    "It can submit forms and change data. Pages can contain private information and misleading instructions.",
+  );
+  expect(
+    screen.getByText(
+      /approval history and agent conversation can include entered text and navigation addresses/,
+    ),
+  ).toBeTruthy();
+  const share = async () => {
+    await user.type(address(), "5173{Enter}");
+    await waitFor(() => expect(toggle().hasAttribute("data-disabled")).toBe(false));
+    toggle().focus();
+    await user.keyboard(" ");
+    expect(toggle().getAttribute("aria-checked")).toBe("true");
+  };
+  await share();
+  expect(screen.getByText("Shared with agent · read and control").getAttribute("aria-live")).toBe(
+    "polite",
+  );
+  expect(document.activeElement).toBe(toggle());
+  act(() => showToolsTab("files"));
+  expect(
+    screen.getByRole("tab", { name: /Browser .*Shared with agent · read and control/ }),
+  ).toBeTruthy();
+  act(() => showToolsTab("browser"));
+  toggle().focus();
+  await user.keyboard(" ");
+  expect(screen.getByText("Sharing stopped.")).toBeTruthy();
+  await share();
+  const id = target.machine + "/s06";
+  const original = workspace.source.getState()!.sessions.find((s) => s.id === id)!.mode;
+  for (const mode of original === "ask"
+    ? (["full-access", "ask"] as const)
+    : (["ask", "full-access"] as const)) {
+    await act(async () => {
+      expect(await workspace.source.setMode(id, mode)).toMatchObject({ ok: true });
+    });
+    await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("false"));
+  }
+  await share();
+  await act(async () => {
+    expect(await workspace.source.switchAgent(id, "sample-careful")).toMatchObject({ ok: true });
+  });
+  await waitFor(() => expect(toggle().getAttribute("aria-checked")).toBe("false"));
+  expect(toggle().hasAttribute("data-disabled")).toBe(true);
+  expect(screen.getByText("Sharing stopped.")).toBeTruthy();
+  await user.click(button("Close browser"));
+  expect(document.activeElement).toBe(address());
+});

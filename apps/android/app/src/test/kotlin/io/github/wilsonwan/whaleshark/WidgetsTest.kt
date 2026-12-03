@@ -1,0 +1,395 @@
+package io.github.wilsonwan.whaleshark
+
+import android.appwidget.AppWidgetManager
+import android.content.Intent
+import android.os.Looper
+import android.view.View
+import android.widget.TextView
+import io.github.wilsonwan.whaleshark.protocol.*
+import io.github.wilsonwan.whaleshark.sessions.FakeMachine
+import java.io.File
+import java.time.Duration
+import java.time.LocalDateTime
+import java.time.ZoneId
+import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.putJsonArray
+import org.junit.Assert.*
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import org.robolectric.Shadows.shadowOf
+import org.robolectric.annotation.Config
+
+private fun live(
+    machine: String,
+    id: String,
+    needsYou: Boolean = false,
+    state: SessionState = if (needsYou) SessionState.NEEDS_YOU else SessionState.WORKING,
+    at: Long = 0,
+    pinnedAt: Long? = null,
+) =
+    WidgetSession(
+        NoticeDestination(machine, id),
+        "Title $id",
+        "notes",
+        state,
+        if (needsYou) "Needs you: Approval" else "Working",
+        if (needsYou) "Wants to run git push" else null,
+        pinnedAt,
+        at = at,
+    )
+
+private fun List<WidgetSession>.ids() = map { it.target.id }
+
+class WidgetDataTest {
+    @Test
+    fun freshSessionsReplaceTheirConnectionsAndOthersAreKeptUntilRemoved() {
+        val known = Known(listOf(live("a", "1"), live("b", "2")), at = 5, live = true)
+        val merged =
+            mergeSessions(
+                known,
+                mapOf("a" to listOf(live("a", "3"), live("a", "4", true))),
+                setOf("a", "b"),
+                9,
+            )
+        assertEquals(listOf("4", "3", "2"), merged.items.map { it.target.id })
+        assertEquals(9, merged.at)
+        assertTrue(merged.live)
+        val offline = mergeSessions(merged, emptyMap(), setOf("a"), 20)
+        assertEquals(listOf("4", "3"), offline.items.map { it.target.id })
+        assertEquals(9, offline.at)
+        assertFalse(offline.live)
+        val many =
+            mergeSessions(Known(), mapOf("a" to (1..40).map { live("a", "$it") }), setOf("a"), 1)
+        assertEquals(40, many.items.size)
+        assertEquals(MOST_WIDGET_ROWS, WidgetChoice().shown(many.items, 1).rows.size)
+    }
+
+    @Test
+    fun sessionsOfAComputerThatIsAwayAreLastAndAskForNothing() {
+        val known = Known(listOf(live("off", "asks", true, at = 9), live("off", "runs", at = 8)))
+        val fresh = mapOf("on" to listOf(live("on", "old", at = 1)))
+        val merged = mergeSessions(known, fresh, setOf("on", "off"), 10)
+        val shown = WidgetChoice().shown(merged.items, 10)
+        assertEquals(emptyList<String>(), shown.asking.ids())
+        assertEquals(listOf("old", "asks", "runs"), shown.rows.ids())
+        assertEquals(listOf(false, true, true), shown.rows.map { it.away })
+        val back = mapOf("on" to fresh.getValue("on"), "off" to known.items)
+        val again = mergeSessions(merged, back, setOf("on", "off"), 11)
+        assertEquals(listOf("asks"), WidgetChoice().shown(again.items, 11).asking.ids())
+    }
+
+    @Test
+    fun nothingIsStoredAgainWhileTheSessionsStayTheSame() {
+        val sessions = listOf(live("a", "1"))
+        val known = Known(sessions, at = 1000, live = true)
+        val fresh = mapOf("a" to sessions)
+        assertSame(known, mergeSessions(known, fresh, setOf("a"), 60_000))
+        assertEquals(600_000, mergeSessions(known, fresh, setOf("a"), 600_000).at)
+        assertEquals(500, mergeSessions(known, fresh, setOf("a"), 500).at)
+        val moved = mapOf("a" to listOf(live("a", "1", true)))
+        assertEquals(60_000, mergeSessions(known, moved, setOf("a"), 60_000).at)
+    }
+
+    @Test
+    fun rowsAreThePinnedAndThenTheRunningSessionsUnlessChosenOtherwise() {
+        val day = 24 * 3_600_000L
+        val sessions =
+            listOf(
+                live("a", "asks-late", true, at = 50),
+                live("b", "asks-first", true, at = 20),
+                live("a", "pinned-old", state = SessionState.DONE, at = 5, pinnedAt = 1),
+                live("a", "pinned-runs", at = 30, pinnedAt = 2),
+                live("a", "runs", at = 40),
+                live("b", "runs-later", at = 60),
+                live("a", "finished", state = SessionState.DONE, at = 45),
+            )
+        val usual = WidgetChoice().shown(sessions, now = 100)
+        assertEquals(listOf("asks-first", "asks-late"), usual.asking.ids())
+        assertEquals(
+            listOf("pinned-runs", "pinned-old", "runs-later", "runs"),
+            usual.rows.ids(),
+        )
+        val all = WidgetChoice(WidgetRows.entries.toSet(), withoutComputers = setOf("b"))
+        assertEquals(listOf("asks-late"), all.shown(sessions, 100).asking.ids())
+        assertEquals(
+            listOf("asks-late", "pinned-runs", "pinned-old", "runs", "finished"),
+            all.shown(sessions, 100).rows.ids(),
+        )
+        assertFalse("finished" in all.shown(sessions, day + 45).rows.ids())
+    }
+
+    @Test
+    fun onlySessionsAWidgetCanShowAreKept() {
+        val now = 100 * 3_600_000L
+        val directory =
+            snapshot(
+                "p" to EntityData.Project("notes", "/notes", null),
+                "runs" to session(SessionState.WORKING, at = 1).copy(project = "p"),
+                "asks" to
+                    session(SessionState.NEEDS_YOU, at = 1)
+                        .copy(
+                            project = "p",
+                            line = SessionLine(SessionLineKind.REQUEST, "Wants to run git push"),
+                        ),
+                "old" to session(SessionState.IDLE, at = 1).copy(project = "p"),
+                "pinned" to session(SessionState.IDLE, at = 1).copy(project = "p", pinnedAt = 3),
+                "recent" to session(SessionState.DONE, at = now - 5).copy(project = "p"),
+                "archived" to
+                    session(SessionState.WORKING, at = 1).copy(project = "p", archivedAt = 2),
+                "snoozed" to
+                    session(SessionState.WORKING, at = 1)
+                        .copy(project = "p", snoozedUntil = now + 1),
+            )
+        val kept = directory.widgetSessions("m", now).associateBy { it.target.id }
+        assertEquals(setOf("runs", "asks", "pinned", "recent"), kept.keys)
+        assertEquals("Wants to run git push", kept.getValue("asks").line)
+        assertEquals(3L, kept.getValue("pinned").pinnedAt)
+        val masked = kept.getValue("asks").masked()
+        assertEquals("Session in notes", masked.title)
+        assertNull(masked.line)
+    }
+
+    @Test
+    fun timesSayWhetherTheyAreLiveAndWhenLimitsStartOver() {
+        val zone = ZoneId.systemDefault()
+        fun at(day: Int, hour: Int) =
+            LocalDateTime.of(2026, 12, day, hour, 0).atZone(zone).toInstant().toEpochMilli()
+        val time = { ms: Long -> java.time.Instant.ofEpochMilli(ms).atZone(zone).hour.toString() }
+        assertEquals("Updated 9", asOf(at(16, 9), true, at(16, 10), time))
+        assertEquals("Offline · last known 15 Dec, 9", asOf(at(15, 9), false, at(16, 10), time))
+        assertEquals("Resets 14", resetWords(at(16, 14), at(16, 10), time))
+        assertEquals("Resets Fri 14", resetWords(at(18, 14), at(16, 10), time))
+        assertEquals("Resets 30 Dec 14", resetWords(at(30, 14), at(16, 10), time))
+        assertEquals("", resetWords(at(16, 9), at(16, 10), time))
+        assertEquals("60%", percent(60.0))
+        assertEquals("9.5%", percent(9.5))
+        assertEquals("12.3%", percent(12.34))
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(application = ScriptedApp::class)
+class WidgetViewsTest {
+    private val app
+        get() = RuntimeEnvironment.getApplication() as ScriptedApp
+
+    private fun text(view: View, id: Int) = view.findViewById<TextView>(id).text.toString()
+
+    @Test
+    fun theStoreKeepsWhatWasShownAndIgnoresADamagedFile() {
+        val file = File(app.cacheDir, "widgets-store")
+        val store = WidgetStore(file)
+        assertEquals(WidgetState(), store.read())
+        val state =
+            WidgetState(
+                Known(
+                    listOf(live("a", "1", true, pinnedAt = 4), live("a", "2").copy(away = true)),
+                    7,
+                    true,
+                ),
+                Known(
+                    listOf(
+                        WidgetLimit("codex", "Codex · 5h", 12.5, 99),
+                        WidgetLimit("pi", "Pi", null, null),
+                    ),
+                    8,
+                    false,
+                ),
+            )
+        store.write(state)
+        assertEquals(state, store.read())
+        file.writeText("{not json")
+        assertEquals(WidgetState(), store.read())
+        file.writeText("x".repeat(300 * 1024))
+        assertEquals(WidgetState(), store.read())
+    }
+
+    @Test
+    fun choicesAreKeptForEachWidgetUntilItIsRemoved() {
+        val file = File(app.cacheDir, "widget-choices")
+        val store = WidgetChoiceStore(file)
+        assertEquals(emptyMap<Int, WidgetChoice>(), store.read())
+        val mine =
+            WidgetChoice(setOf(WidgetRows.FINISHED), setOf("laptop"), withoutAgents = setOf("pi"))
+        store.save(1, mine)
+        store.save(2, WidgetChoice(rows = emptySet()))
+        assertEquals(mapOf(1 to mine, 2 to WidgetChoice(emptySet())), store.read())
+        store.forget(setOf(1))
+        assertEquals(setOf(2), store.read().keys)
+        file.writeText("{\"1\":7}")
+        assertEquals(emptyMap<Int, WidgetChoice>(), store.read())
+    }
+
+    private fun sessionsWidget(hides: Boolean = false, vararg sessions: WidgetSession): View {
+        val manager = shadowOf(AppWidgetManager.getInstance(app))
+        val id = manager.createWidget(SessionsWidget::class.java, R.layout.widget_sessions)
+        Widgets(app, hides = { hides })
+            .write(WidgetState(Known(sessions.toList(), System.currentTimeMillis(), false)))
+        return manager.getViewFor(id)
+    }
+
+    private fun View.tapped(): Intent {
+        assertTrue(performClick())
+        return shadowOf(app).nextStartedActivity
+    }
+
+    @Test
+    fun theNumberAtTheTopOpensTheSessionThatWaitsLongest() {
+        val view =
+            sessionsWidget(
+                false,
+                live("a", "1"),
+                live("a", "2", true, at = 9),
+                live("b", "3", true, at = 4),
+            )
+        assertEquals("2 need you", text(view, R.id.widget_title))
+        val header = view.findViewById<View>(R.id.widget_header)
+        assertEquals(
+            "2 sessions need you. Open the next one",
+            header.contentDescription.toString(),
+        )
+        assertTrue(text(view, R.id.widget_when).startsWith("Offline · last known "))
+        assertEquals(NoticeDestination("b", "3"), header.tapped().opening()?.target)
+    }
+
+    @Test
+    fun withoutAQuestionTheTopNamesTheAppAndOpensIt() {
+        val view = sessionsWidget(false, live("a", "1"))
+        assertEquals(app.getString(R.string.app_name), text(view, R.id.widget_title))
+        val opening = view.findViewById<View>(R.id.widget_header).tapped().opening()
+        assertNotNull(opening)
+        assertNull(opening?.target)
+    }
+
+    @Test
+    fun theWidgetStartsASessionByTextOrByVoice() {
+        val view = sessionsWidget()
+        assertEquals("Nothing running", text(view, R.id.widget_empty))
+        assertEquals(NEW_SESSION, view.findViewById<View>(R.id.widget_new).tapped().action)
+        assertEquals(SPEAK_SESSION, view.findViewById<View>(R.id.widget_talk).tapped().action)
+    }
+
+    @Test
+    fun aWidgetIsDrawnFromTheFileBeforeTheAppConnects() {
+        val manager = shadowOf(AppWidgetManager.getInstance(app))
+        val id = manager.createWidget(SessionsWidget::class.java, R.layout.widget_sessions)
+        assertEquals("Open Whaleshark to load this", text(manager.getViewFor(id), R.id.widget_when))
+        val file = File(app.noBackupFilesDir, "widgets")
+        WidgetStore(file).write(WidgetState(Known(listOf(live("a", "1", true)), 7, false)))
+        Widgets(app, hides = { false }).render()
+        assertEquals("1 needs you", text(manager.getViewFor(id), R.id.widget_title))
+    }
+
+    @Test
+    fun theLimitsWidgetTitlesItself() {
+        val limits = Known(listOf(WidgetLimit("pi", "Pi · 5h", 40.0, null)), 1, true)
+        val view = WidgetDrawing(app, 5).all(limits).apply(app, null)
+        assertEquals("Usage limits", text(view, R.id.widget_title))
+        assertTrue(text(view, R.id.widget_when).startsWith("Updated "))
+    }
+
+    @Test
+    fun aSmallUsageWidgetShowsTheLimitWithTheLeastLeft() {
+        fun small(vararg limits: WidgetLimit) =
+            WidgetDrawing(app, 5).tightest(Known(limits.toList(), 1, true)).apply(app, null)
+        val view =
+            small(
+                WidgetLimit("pi", "Pi", null, null),
+                WidgetLimit("claudecode", "Claude Code · Weekly", 60.0, null),
+                WidgetLimit("claudecode", "Claude Code · 5h", 42.0, null),
+            )
+        assertEquals("42% left", text(view, R.id.widget_percent))
+        assertEquals("Claude Code · 5h", text(view, R.id.widget_name))
+        assertEquals("No limits reported", text(small(), R.id.widget_percent))
+        assertEquals(
+            "Not reported",
+            text(small(WidgetLimit("pi", "Pi", null, null)), R.id.widget_percent),
+        )
+    }
+}
+
+class WidgetFeedTest : ShellFixture() {
+    private val store
+        get() = WidgetStore(File(app.noBackupFilesDir, "widgets"))
+
+    @Test
+    fun aWidgetPlacedAfterTheAppWasOpenShowsWhatItLastKnew() = runTest {
+        val fake =
+            FakeMachine(backgroundScope, listOf(FakeMachine.project(), FakeMachine.session("s1")))
+        fake.connect()
+        supply(fake)
+        openSavedMachine()
+        awaitTag("session-s1")
+        fun awaitStore(ready: (WidgetState) -> Boolean) =
+            compose.waitUntil(10000) {
+                testScheduler.runCurrent()
+                shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+                ready(store.read())
+            }
+        awaitStore { it.sessions.live }
+        fake.drop()
+        awaitStore { !it.sessions.live }
+        assertTrue(store.read().sessions.at > 0)
+        assertTrue(fake.params("usage.limits").isEmpty())
+    }
+
+    @Test
+    fun runningSessionsAndLimitsReachThePlacedWidgets() = runTest {
+        val manager = shadowOf(AppWidgetManager.getInstance(app))
+        manager.createWidget(SessionsWidget::class.java, R.layout.widget_sessions)
+        manager.createWidget(LimitsWidget::class.java, R.layout.widget_limits)
+        val fake =
+            FakeMachine(
+                backgroundScope,
+                listOf(FakeMachine.project(), FakeMachine.session("s1"), FakeMachine.session("s2")),
+            )
+        fake.usage.limits = buildJsonObject {
+            putJsonArray("agents") {
+                add(
+                    fake.usage.agentLimits(
+                        "claudecode",
+                        "max",
+                        fake.usage.window("five", "5h", 18_000_000, 40.0, null),
+                    )
+                )
+            }
+        }
+        fake.connect()
+        supply(fake)
+        openSavedMachine()
+        awaitTag("session-s1")
+        val base = FakeMachine.session("s1")
+        val data = base.getValue("data").jsonObject + mapOf("state" to JsonPrimitive("working"))
+        fake.change(JsonObject(base + ("data" to JsonObject(data))))
+        app.widgets.wanted()
+        compose.waitUntil(10000) {
+            testScheduler.runCurrent()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+            store.read().let { it.sessions.live && it.limits.items.isNotEmpty() }
+        }
+        val state = store.read()
+        assertEquals(listOf(NoticeDestination("m", "s1")), state.sessions.items.map { it.target })
+        assertEquals(
+            listOf(WidgetLimit("claudecode", "Claude Code · 5h", 60.0, null)),
+            state.limits.items,
+        )
+        fake.failNext("usage.limits", "failed", "Try later")
+        val asked = fake.params("usage.limits").size
+        app.widgets.wanted()
+        compose.waitUntil(10000) {
+            testScheduler.runCurrent()
+            shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+            fake.params("usage.limits").size > asked
+        }
+        testScheduler.runCurrent()
+        compose.waitForIdle()
+        shadowOf(Looper.getMainLooper()).idleFor(Duration.ofSeconds(1))
+        assertEquals(state.limits, store.read().limits)
+    }
+}

@@ -1,0 +1,114 @@
+package io.github.wilsonwan.whaleshark
+
+import android.app.UiModeManager
+import android.content.Context
+import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.core.content.edit
+import io.github.wilsonwan.whaleshark.saved.Settings
+import io.github.wilsonwan.whaleshark.saved.SharedSettings
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+
+internal enum class Theme(val label: String, val night: Int) {
+    SYSTEM("System", UiModeManager.MODE_NIGHT_AUTO),
+    LIGHT("Light", UiModeManager.MODE_NIGHT_NO),
+    DARK("Dark", UiModeManager.MODE_NIGHT_YES);
+
+    val word = name.lowercase()
+}
+
+/** How the app looks and starts sessions, which the person's other devices share. */
+@Stable
+internal class PhoneSettings(
+    scope: CoroutineScope? = null,
+    context: Context? = null,
+    io: CoroutineDispatcher = Dispatchers.IO,
+    private val shared: SharedSettings = sharedSettings(scope, context, io),
+) {
+    private val store = OrderedPreferences("phone", scope, context, io)
+    private val modes = context?.getSystemService(UiModeManager::class.java)
+
+    var theme by mutableStateOf(Theme.SYSTEM)
+        private set
+
+    var fetchBeforeWorktree by mutableStateOf(true)
+        private set
+
+    /**
+     * Whether an open session covers the tab bar on a phone, instead of sitting above it. It stays
+     * on this phone.
+     */
+    var fullScreenSessions by mutableStateOf(false)
+        private set
+
+    private var fullScreenChosen = false
+    private var loaded = false
+
+    init {
+        shared.onChange { name ->
+            when (name) {
+                Settings.theme.name -> showTheme()
+                Settings.fetchFirst.name -> fetchBeforeWorktree = shared[Settings.fetchFirst]
+            }
+        }
+    }
+
+    private fun showTheme() {
+        val next = Theme.entries.first { it.word == shared[Settings.theme] }
+        if (next == theme) return
+        theme = next
+        if (loaded) keepColours()
+    }
+
+    /** The system keeps the choice and recreates the screen in the chosen colours. */
+    private fun keepColours() = modes?.setApplicationNightMode(theme.night)
+
+    suspend fun load() {
+        shared.load()
+        val (fetch, theme, fullScreen) =
+            store.read {
+                if (it.contains(FORMER_ICON)) it.edit { remove(FORMER_ICON) }
+                Triple(
+                    if (it.contains(FETCH)) it.getBoolean(FETCH, true) else null,
+                    it.getString(THEME, null),
+                    it.getBoolean(FULL_SCREEN_SESSIONS, false),
+                )
+            } ?: return
+        shared.moveEarlier("phone") {
+            this[Settings.fetchFirst] = fetch
+            this[Settings.theme] = Theme.entries.find { it.name == theme }?.word
+        }
+        loaded = true
+        if (!fullScreenChosen) fullScreenSessions = fullScreen
+    }
+
+    fun choose(theme: Theme) {
+        shared[Settings.theme] = theme.word
+        if (!loaded) keepColours()
+    }
+
+    fun fetchBeforeWorktree(fetch: Boolean) {
+        shared[Settings.fetchFirst] = fetch
+    }
+
+    fun fullScreenSessions(fullScreen: Boolean) {
+        fullScreenChosen = true
+        fullScreenSessions = fullScreen
+        store.save { putBoolean(FULL_SCREEN_SESSIONS, fullScreen) }
+    }
+
+    private companion object {
+        /** A choice that earlier versions stored. */
+        const val FORMER_ICON = "session-icon"
+        const val FETCH = "fetch-before-worktree"
+        const val FULL_SCREEN_SESSIONS = "full-screen-sessions"
+        const val THEME = "theme"
+    }
+}
+
+internal val LocalPhoneSettings = staticCompositionLocalOf { PhoneSettings() }

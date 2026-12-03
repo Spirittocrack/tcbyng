@@ -1,0 +1,649 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import type { AgentVariable } from "@whaleshark/protocol";
+import { act, screen, waitFor, within, fireEvent } from "@testing-library/react";
+import { beforeEach, describe, expect, test, vi } from "vite-plus/test";
+import { useFastClock } from "../test/fast-clock";
+import { createMockSource, type MockSource } from "../sessions/mock";
+import { failed } from "../sessions";
+import { openSettings } from "../shell/overlays";
+import { renderApp } from "../test/app";
+import { project, session } from "../test/sessions";
+import { folder } from "../sessions/mock-folders";
+import { sampleBases } from "../sessions/mock-worktrees";
+import { liveSource, onLocal, result } from "../test/server";
+
+beforeEach(useFastClock);
+
+describe("Projects page", () => {
+  type User = ReturnType<typeof renderApp>["user"];
+
+  async function openProjects(user: User) {
+    await user.keyboard("{Control>}k{/Control}");
+    const palette = await screen.findByRole("dialog", { name: "Command palette" });
+    await waitFor(() => expect(document.activeElement).toBe(within(palette).getByRole("combobox")));
+    await user.paste("folder settings");
+    await user.keyboard("{Enter}");
+    return screen.findByRole("dialog", { name: "Folders" });
+  }
+
+  async function showProjects() {
+    act(() => openSettings("projects"));
+    return screen.findByRole("dialog", { name: "Folders" });
+  }
+
+  const rowOf = (dialog: HTMLElement, name: string) =>
+    within(dialog).getByText(name).closest<HTMLElement>("[data-project-id]")!;
+  const defaultTrust = (group: HTMLElement) =>
+    within(group).getByRole("combobox", { name: "Default folder trust" });
+
+  describe("Projects page", () => {
+    test("Open folder settings opens it first in Workspace, listing projects by name with folders, sessions and the default trust", async () => {
+      const source = createMockSource({
+        projects: [
+          project("z", "zebra", "/code/zebra"),
+          project("a", "Alpha", "/code/alpha"),
+          project("b", "beta", "/code/beta"),
+        ],
+        sessions: [
+          session("1", { project: "a" }),
+          session("2", { project: "b" }),
+          session("3", { project: "b" }),
+          session("4", { project: "b", archivedAt: 1 }),
+          session("5", { project: "z", archivedAt: 1 }),
+        ],
+        settings: { defaultPermissionMode: "accept-edits", defaultProjectTrust: "trusted" },
+      });
+      const update = vi.spyOn(source, "updateSettings");
+      const { user } = renderApp({ source });
+      const dialog = await openProjects(user);
+      const pages = screen.getByRole("navigation", { name: "Settings pages" });
+      const projects = within(pages).getByRole("button", { name: "Folders" });
+      expect(projects.getAttribute("aria-current")).toBe("page");
+      const workspace = within(pages).getByRole("heading", { name: "Workspace" });
+      expect(workspace.parentElement?.querySelector("button")).toBe(projects);
+
+      const group = within(dialog).getByRole("region", { name: "Folders" });
+      const names = ["Alpha", "beta", "zebra"];
+      const rows = [...group.querySelectorAll<HTMLElement>("[data-project-id]")];
+      expect(rows.map((row) => names.find((name) => within(row).queryByText(name)))).toEqual(names);
+      expect(rows.map((row) => within(row).queryByText(/^\/code\//)?.textContent)).toEqual([
+        "/code/alpha",
+        "/code/beta",
+        "/code/zebra",
+      ]);
+      expect(rows.map((row) => within(row).queryByText(/session/)?.textContent)).toEqual([
+        "1 session",
+        "2 sessions",
+        undefined,
+      ]);
+      expect(rows[0]!.textContent).not.toMatch(/\bOn /);
+      expect(within(group).getByRole("button", { name: "Add folder…" })).toBeTruthy();
+      expect(
+        within(group).getByText(
+          "Agents run what a trusted folder brings along: its own settings, hooks and MCP servers.",
+        ),
+      ).toBeTruthy();
+      act(() => source.put({ projects: [project("c", "Gamma", "/code/gamma")] }));
+      expect(await within(dialog).findByText("Gamma")).toBeTruthy();
+      expect(within(dialog).getByText("/code/gamma")).toBeTruthy();
+
+      const fresh = within(dialog).getByRole("region", { name: "New folders" });
+      expect(defaultTrust(fresh).textContent).toBe("Trusted");
+      await user.click(defaultTrust(fresh));
+      await screen.findByRole("listbox");
+      expect(screen.getAllByRole("option").map((option) => option.textContent)).toEqual([
+        "Ask first",
+        "Trusted",
+        "Not trusted",
+      ]);
+      await user.click(screen.getByRole("option", { name: "Not trusted" }));
+      expect(update).toHaveBeenLastCalledWith({ defaultProjectTrust: "untrusted" });
+      await waitFor(() => expect(defaultTrust(fresh).textContent).toBe("Not trusted"));
+    });
+  });
+
+  describe("a project's menu", () => {
+    async function openAlpha() {
+      const source = createMockSource({
+        projects: [
+          { ...project("a", "Alpha"), env: [{ name: "OPENROUTER_API_KEY", secret: true }] },
+        ],
+        sessions: [],
+      });
+      const { user } = renderApp({ source });
+      const dialog = await showProjects();
+      const open = () =>
+        user.click(within(dialog).getByRole("button", { name: "Actions for Alpha" }));
+      return { user, source, dialog, open };
+    }
+
+    test("shows and hides a panel, and a check stands beside what shows", async () => {
+      const { user, dialog, open } = await openAlpha();
+      await open();
+      const worktrees = await screen.findByRole("menuitemcheckbox", { name: "Worktrees" });
+      expect(worktrees.getAttribute("aria-checked")).toBe("false");
+      expect(
+        screen.getByRole("menuitemcheckbox", {
+          name: /^MCP file in this repository for Alpha on /,
+        }),
+      ).toBeTruthy();
+      await user.click(worktrees);
+      expect(await within(dialog).findByRole("group", { name: "Worktrees" })).toBeTruthy();
+      await open();
+      const shown = await screen.findByRole("menuitemcheckbox", { name: "Worktrees" });
+      expect(shown.getAttribute("aria-checked")).toBe("true");
+      await user.click(shown);
+      expect(within(dialog).queryByRole("group", { name: "Worktrees" })).toBeNull();
+    });
+
+    test("Variables changes the project's variables through the source", async () => {
+      const { user, source, dialog, open } = await openAlpha();
+      const save = vi.spyOn(source, "setProjectVariables");
+      const secret = vi.spyOn(source, "setProjectSecret");
+      await open();
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: "Variables" }));
+      const panel = await within(dialog).findByRole("group", { name: "Variables" });
+      expect(within(panel).getByText("OPENROUTER_API_KEY")).toBeTruthy();
+      expect(within(panel).getByText("Saved")).toBeTruthy();
+      await user.click(within(panel).getByRole("button", { name: "Add variable" }));
+      const form = within(panel).getByRole("form", { name: "New variable" });
+      await user.click(within(form).getByLabelText("Name"));
+      await user.paste("API_BASE");
+      await user.click(within(form).getByLabelText("Value"));
+      await user.paste("https://example.test");
+      await user.click(within(form).getByRole("button", { name: "Save" }));
+      expect(save).toHaveBeenCalledExactlyOnceWith(
+        "a",
+        [
+          { name: "OPENROUTER_API_KEY", secret: true },
+          { name: "API_BASE", value: "https://example.test" },
+        ],
+        ["API_BASE"],
+      );
+      expect(await within(panel).findByText("https://example.test")).toBeTruthy();
+      await user.click(within(panel).getByRole("button", { name: "Remove OPENROUTER_API_KEY" }));
+      expect(secret).toHaveBeenCalledExactlyOnceWith("a", "OPENROUTER_API_KEY", null);
+      await waitFor(() => expect(within(panel).queryByText("OPENROUTER_API_KEY")).toBeNull());
+    });
+
+    async function showVariables(env: AgentVariable[]) {
+      const source = createMockSource({
+        projects: [{ ...project("a", "Alpha"), env }],
+        sessions: [],
+      });
+      const { user } = renderApp({ source });
+      const dialog = await showProjects();
+      await user.click(within(dialog).getByRole("button", { name: "Actions for Alpha" }));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: "Variables" }));
+      const panel = within(await within(dialog).findByRole("group", { name: "Variables" }));
+      return { source, user, panel };
+    }
+
+    test("a secret is kept until the value in its place is saved", async () => {
+      const { source, user, panel } = await showVariables([{ name: "API_TOKEN", secret: true }]);
+      const env = () => source.getState()?.projects[0]?.env;
+      const secret = () => panel.getByRole("switch", { name: "API_TOKEN is secret" });
+      await user.click(secret());
+      await user.click(panel.getByRole("button", { name: "Cancel" }));
+      expect(env()).toEqual([{ name: "API_TOKEN", secret: true }]);
+
+      const setSecret = vi.spyOn(source, "setProjectSecret");
+      await user.click(secret());
+      await user.click(panel.getByLabelText("Value"));
+      await user.paste("plain");
+      await user.click(panel.getByRole("button", { name: "Save" }));
+      expect(await panel.findByText("plain")).toBeTruthy();
+      expect(env()).toEqual([{ name: "API_TOKEN", value: "plain" }]);
+      expect(setSecret).toHaveBeenCalledExactlyOnceWith("a", "API_TOKEN", null);
+    });
+
+    test("names the variables it renames and removes", async () => {
+      const { source, user, panel } = await showVariables([
+        { name: "API_BASE", value: "x" },
+        { name: "API_REGION", value: "north" },
+      ]);
+      const save = vi.spyOn(source, "setProjectVariables");
+      await user.click(panel.getByRole("button", { name: "Edit API_BASE" }));
+      const name = panel.getByLabelText("Name");
+      await user.clear(name);
+      await user.click(name);
+      await user.paste("API_URL");
+      await user.click(panel.getByRole("button", { name: "Save" }));
+      const region = { name: "API_REGION", value: "north" };
+      const url = { name: "API_URL", value: "x" };
+      expect(save).toHaveBeenLastCalledWith("a", [url, region], ["API_BASE", "API_URL"]);
+      await user.click(await panel.findByRole("button", { name: "Remove API_REGION" }));
+      expect(save).toHaveBeenLastCalledWith("a", [url], ["API_REGION"]);
+    });
+
+    test("says why a variable was not removed", async () => {
+      const { source, user, panel } = await showVariables([{ name: "API_BASE", value: "x" }]);
+      vi.spyOn(source, "setProjectVariables").mockResolvedValue(failed("The disk is full."));
+      await user.click(panel.getByRole("button", { name: "Remove API_BASE" }));
+      expect((await panel.findByRole("alert")).textContent).toBe("The disk is full.");
+      expect(panel.getByText("API_BASE")).toBeTruthy();
+    });
+
+    test("says that MCP preview is unavailable only while its file is open", async () => {
+      const source = createMockSource({ projects: [project("a", "Alpha")], sessions: [] });
+      vi.spyOn(source, "getState").mockReturnValue({ ...source.getState()!, mcp: undefined });
+      const { user } = renderApp({ source });
+      const dialog = await showProjects();
+      const note = () => within(dialog).queryByText(/^MCP files cannot be read on /);
+      expect(note()).toBeNull();
+      for (const shown of [true, false]) {
+        await user.click(within(dialog).getByRole("button", { name: "Actions for Alpha" }));
+        await user.click(await screen.findByRole("menuitemcheckbox", { name: /^MCP file/ }));
+        expect(!!note()).toBe(shown);
+      }
+    });
+  });
+
+  describe("renaming a project", () => {
+    function setUp() {
+      const source = createMockSource({
+        projects: [project("a", "Alpha"), project("b", "Beta")],
+        sessions: [],
+      });
+      const rename = vi.spyOn(source, "renameProject");
+      return { source, rename };
+    }
+
+    async function chooseRename(user: User, row: HTMLElement) {
+      await user.click(within(row).getByRole("button", { name: /^Actions for / }));
+      await user.click(await screen.findByRole("menuitem", { name: "Rename" }));
+      await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+      return within(row).getByRole<HTMLInputElement>("textbox", { name: "Folder name" });
+    }
+
+    async function startRename(source: MockSource, name: string) {
+      const result = renderApp({ source });
+      const dialog = await showProjects();
+      const row = rowOf(dialog, name);
+      const field = await chooseRename(result.user, row);
+      return { ...result, dialog, row, field };
+    }
+
+    test("Enter saves a trimmed name, Escape, empty or unchanged text save nothing, focus returns to the row's menu, and moving focus away saves and leaves the focus there", async () => {
+      const { source, rename } = setUp();
+      const { user, dialog, row, field } = await startRename(source, "Alpha");
+      const menu = () => within(row).getByRole("button", { name: /^Actions for / });
+      expect(document.activeElement).toBe(field);
+      expect(field.value).toBe("Alpha");
+      expect([field.selectionStart, field.selectionEnd]).toEqual([0, 5]);
+
+      await user.type(field, "zzz");
+      await user.keyboard("{Escape}");
+      expect(within(dialog).queryByRole("textbox", { name: "Folder name" })).toBeNull();
+      expect(within(dialog).getByText("Alpha")).toBeTruthy();
+      expect(screen.getByRole("dialog", { name: "Folders" })).toBe(dialog);
+      await waitFor(() => expect(document.activeElement).toBe(menu()));
+
+      await user.clear(await chooseRename(user, row));
+      await user.keyboard("   {Enter}");
+      expect(within(dialog).getByText("Alpha")).toBeTruthy();
+      await user.clear(await chooseRename(user, row));
+      await user.keyboard(" Alpha {Enter}");
+      expect(within(dialog).queryByRole("textbox", { name: "Folder name" })).toBeNull();
+      await waitFor(() => expect(document.activeElement).toBe(menu()));
+      expect(rename).not.toHaveBeenCalled();
+
+      await chooseRename(user, row);
+      await user.keyboard("  Gamma  {Enter}");
+      expect(rename).toHaveBeenCalledExactlyOnceWith("a", "Gamma");
+      expect(await within(dialog).findByText("Gamma")).toBeTruthy();
+      expect(within(dialog).queryByRole("textbox", { name: "Folder name" })).toBeNull();
+      expect(source.getState()!.projects.find((entry) => entry.id === "a")?.name).toBe("Gamma");
+      await waitFor(() => expect(document.activeElement).toBe(menu()));
+
+      const again = await chooseRename(user, row);
+      await user.clear(again);
+      await user.type(again, "Delta");
+      await user.tab();
+      await waitFor(() => expect(rename).toHaveBeenLastCalledWith("a", "Delta"));
+      await within(dialog).findByText("Delta");
+      expect(document.activeElement).toBe(
+        within(rowOf(dialog, "Delta")).getByRole("combobox", { name: "Trust" }),
+      );
+    });
+  });
+
+  describe("Project trust", () => {
+    const trustOf = (row: HTMLElement) => within(row).getByRole("combobox", { name: "Trust" });
+
+    function setUp() {
+      const source = createMockSource({
+        projects: [
+          { ...project("a", "Alpha"), trust: "ask" },
+          { ...project("b", "Beta"), trust: "trusted" },
+          { ...project("c", "Gamma"), trust: "untrusted" },
+          { ...project("d", "Delta"), trust: null },
+        ],
+        sessions: [],
+      });
+      const real = source.setProjectTrust.bind(source);
+      return { source, real, setTrust: vi.spyOn(source, "setProjectTrust") };
+    }
+
+    test("each project's Trust shows its trust, and a choice disables it until the source reports the new trust", async () => {
+      const { source, real, setTrust } = setUp();
+      let release = () => {};
+      setTrust.mockImplementation(
+        (id, trust) =>
+          new Promise((resolve) => {
+            release = () => void real(id, trust).then(resolve);
+          }),
+      );
+      const { user } = renderApp({ source });
+      const dialog = await showProjects();
+      expect(trustOf(rowOf(dialog, "Alpha")).textContent).toBe("Ask first");
+      expect(trustOf(rowOf(dialog, "Beta")).textContent).toBe("Trusted");
+      expect(trustOf(rowOf(dialog, "Gamma")).textContent).toBe("Not trusted");
+      expect(within(rowOf(dialog, "Delta")).queryByRole("combobox")).toBeNull();
+      const select = trustOf(rowOf(dialog, "Alpha"));
+      expect(document.getElementById(select.getAttribute("aria-describedby")!)?.textContent).toBe(
+        "Alpha",
+      );
+      await user.click(select);
+      await user.click(await screen.findByRole("option", { name: "Trusted" }));
+      expect(setTrust).toHaveBeenCalledWith("a", "trusted");
+      expect(select.hasAttribute("disabled")).toBe(true);
+      expect(select.getAttribute("aria-busy")).toBe("true");
+      expect(select.textContent).toBe("Ask first");
+      await act(async () => release());
+      await waitFor(() => expect(select.textContent).toBe("Trusted"));
+      expect(select.hasAttribute("disabled")).toBe(false);
+    });
+  });
+});
+
+describe("Worktrees", () => {
+  const button = (name: string) => {
+    const found = screen
+      .getAllByRole<HTMLButtonElement>("button", { name })
+      .filter((candidate) => !candidate.closest("nav"));
+    if (found.length !== 1) throw new Error(`${found.length} buttons named ${name}`);
+    return found[0]!;
+  };
+  const input = (name: string) => screen.getByRole<HTMLInputElement>("textbox", { name });
+  const open = async (page: "projects" | "worktrees") => {
+    act(() => openSettings(page));
+    await screen.findByRole("dialog", { name: page === "projects" ? "Folders" : "Worktrees" });
+  };
+
+  describe("a project's worktree settings", () => {
+    const toggleWorktrees = async (user: ReturnType<typeof renderApp>["user"]) => {
+      await user.click(button("Actions for p1"));
+      await user.click(await screen.findByRole("menuitemcheckbox", { name: "Worktrees" }));
+    };
+    const path = (index: number) => input("Ignored path " + index);
+    const base = () => screen.getByRole("combobox", { name: "Default base" });
+
+    test("a project loads its saved base on demand, offers automatic and reflects saved defaults in New session", async () => {
+      const bases = sampleBases();
+      bases.defaults.defaultBase = { kind: "local", branch: "gone" };
+      const source = createMockSource({
+        projects: [project("p1")],
+        sessions: [],
+        bases: { p1: bases },
+      });
+      const save = vi.spyOn(source, "setWorktreeSettings");
+      const { user } = renderApp({ source });
+      await open("projects");
+      const list = vi.spyOn(source, "listBases").mockResolvedValueOnce(failed("Try later"));
+      expect(list).not.toHaveBeenCalled();
+      await toggleWorktrees(user);
+      expect(await screen.findByText("Try later")).toBeTruthy();
+      await user.click(button("Try again"));
+      expect(base().textContent).toBe("gone");
+      await user.click(base());
+      const missing = await screen.findByRole("option", { name: "gone" });
+      expect(missing.getAttribute("aria-disabled")).not.toBe("true");
+      await user.click(await screen.findByRole("option", { name: "Automatic" }));
+      expect(save).toHaveBeenCalledWith("p1", { defaultBase: null });
+      await user.click(base());
+      await user.click(await screen.findByRole("option", { name: "release" }));
+      expect(save).toHaveBeenCalledWith("p1", {
+        defaultBase: { kind: "local", branch: "release" },
+      });
+      await user.click(screen.getByRole("switch", { name: "Start new sessions in a worktree" }));
+      expect(save).toHaveBeenCalledWith("p1", { worktreeByDefault: true });
+      await toggleWorktrees(user);
+      await toggleWorktrees(user);
+      expect(base().textContent).toContain("release");
+      await user.keyboard("{Escape}");
+      expect((await screen.findByRole("combobox", { name: "Base" })).textContent).toContain(
+        "release",
+      );
+    });
+
+    test("a copy entry waits for blur, keeps refused text, can be corrected and removed, and a blank entry stays local", async () => {
+      const source = createMockSource({ projects: [project("p1")], sessions: [] });
+      const save = vi.spyOn(source, "setWorktreeSettings");
+      const { user } = renderApp({ source });
+      await open("projects");
+      await toggleWorktrees(user);
+      expect(path(1).value).toBe(".env");
+      expect(path(2).value).toBe(".env.*");
+      await user.click(button("Add"));
+      await user.click(path(3));
+      await user.tab();
+      expect(save).not.toHaveBeenCalled();
+      await user.type(path(3), "../bad");
+      await user.tab();
+      expect(await screen.findByText(/Use up to 30 relative paths/)).toBeTruthy();
+      expect(path(3).value).toBe("../bad");
+      await user.clear(path(3));
+      await user.click(path(3));
+      await user.paste("config/*.local");
+      await user.tab();
+      expect(save).toHaveBeenLastCalledWith("p1", {
+        copyIgnored: [".env", ".env.*", "config/*.local"],
+      });
+      await user.click(button("Remove ignored path 1"));
+      expect(save).toHaveBeenLastCalledWith("p1", { copyIgnored: [".env.*", "config/*.local"] });
+      await toggleWorktrees(user);
+      await toggleWorktrees(user);
+      expect(path(1).value).toBe(".env.*");
+      expect(path(2).value).toBe("config/*.local");
+      await user.click(button("Add"));
+      await user.click(button("Remove ignored path 1"));
+      expect(save).toHaveBeenLastCalledWith("p1", { copyIgnored: ["config/*.local"] });
+      expect(path(2).value).toBe("");
+      await toggleWorktrees(user);
+      await toggleWorktrees(user);
+      expect(path(1).value).toBe("config/*.local");
+      expect(screen.queryByRole("textbox", { name: "Ignored path 2" })).toBeNull();
+    });
+  });
+
+  describe("the Worktrees page", () => {
+    const days = () =>
+      screen.getByRole<HTMLInputElement>("textbox", { name: "Suggest worktrees not used for" });
+    const sweep = () => screen.getByRole("switch", { name: "Remove merged ones by itself" });
+
+    test("Worktrees uses the folder browser without adding a project, and keeps refused paths and prefixes", async () => {
+      const source = createMockSource({
+        projects: [],
+        sessions: [],
+        folders: { home: "/home", root: folder({ home: folder({ trees: folder() }) }) },
+      });
+      const add = vi.spyOn(source, "addProject");
+      const save = vi.spyOn(source, "updateSettings");
+      const { user } = renderApp({ source });
+      await open("worktrees");
+      const prefix = input("Fixed word");
+      expect(prefix.value).toBe("whaleshark/");
+      await user.type(prefix, "..");
+      expect(save).not.toHaveBeenCalled();
+      await user.tab();
+      expect(await screen.findByText(/Use at most 50/)).toBeTruthy();
+      expect(prefix.value).toBe("whaleshark/..");
+      await user.clear(prefix);
+      await user.tab();
+      expect(save).toHaveBeenLastCalledWith({ branchPrefix: "", scope: "everywhere" });
+      await user.click(button("Change…"));
+      await screen.findByRole("dialog", { name: "Worktree folder" });
+      fireEvent.change(input("Folder"), { target: { value: "relative" } });
+      await user.click(button("Choose folder"));
+      expect(await screen.findByText(/Use an absolute path/)).toBeTruthy();
+      expect(input("Folder").value).toBe("relative");
+      await user.click(screen.getByRole("option", { name: "trees" }));
+      await user.click(button("Choose folder"));
+      expect(save).toHaveBeenLastCalledWith({ worktreeFolder: "/home/trees" });
+      expect(add).not.toHaveBeenCalled();
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Worktree folder" })).toBeNull(),
+      );
+      await user.click(button("Use default"));
+      expect(save).toHaveBeenLastCalledWith({ worktreeFolder: null });
+      expect(await screen.findByText("worktrees in the data folder")).toBeTruthy();
+    });
+
+    test("each way to name branches shows its own field and keeps what the others saved", async () => {
+      const source = createMockSource({ projects: [], sessions: [] });
+      const save = vi.spyOn(source, "updateSettings");
+      const { user } = renderApp({ source });
+      await open("worktrees");
+      const naming = () => screen.getByRole("combobox", { name: "Branch names" });
+      const choose = async (name: string) => {
+        await user.click(naming());
+        await user.click(await screen.findByRole("option", { name }));
+        await waitFor(() => expect(naming().textContent).toBe(name));
+      };
+      const field = (name: string) => screen.queryByRole<HTMLInputElement>("textbox", { name });
+      const fields = () => [field("Fixed word"), field("Your rules")];
+      expect(naming().textContent).toBe("Fixed");
+      expect(fields().map((each) => each?.value)).toEqual(["whaleshark/", undefined]);
+      await choose("Semantic");
+      expect(fields()).toEqual([null, null]);
+      expect(screen.getByText(/like feat\/add-search/)).toBeTruthy();
+      await choose("Custom");
+      expect(fields().map((each) => each?.value)).toEqual([undefined, ""]);
+      const text = "Start with the issue number.\nThen a description.";
+      await user.click(field("Your rules")!);
+      await user.paste(text);
+      await user.tab();
+      expect(save).toHaveBeenLastCalledWith({ branchInstructions: text, scope: "everywhere" });
+      const saves = save.mock.calls.length;
+      fireEvent.change(field("Your rules")!, { target: { value: "é".repeat(241) } });
+      fireEvent.blur(field("Your rules")!);
+      expect(await screen.findByText(/Use at most 480/)).toBeTruthy();
+      expect(save).toHaveBeenCalledTimes(saves);
+      fireEvent.change(field("Your rules")!, { target: { value: text } });
+      fireEvent.blur(field("Your rules")!);
+      await choose("Fixed");
+      expect(field("Fixed word")!.value).toBe("whaleshark/");
+      await choose("Custom");
+      expect(field("Your rules")!.value).toBe(text);
+    });
+
+    test("older servers explain all unavailable settings", async () => {
+      renderApp({
+        source: createMockSource({
+          projects: [],
+          sessions: [],
+          settings: { defaultProjectTrust: "ask", defaultPermissionMode: "auto" },
+        }),
+      });
+      await open("worktrees");
+      expect(screen.getAllByText(/The server on .* is too old for this setting/)).toHaveLength(4);
+      expect(screen.queryByRole("textbox", { name: "Suggest worktrees not used for" })).toBeNull();
+      expect(sweep().hasAttribute("data-disabled")).toBe(true);
+      expect(input("Fixed word").disabled).toBe(true);
+    });
+
+    test("days save on blur only when valid, and the sweep sends its boolean alone, following the directory on refusal or change", async () => {
+      const { source, user } = renderApp();
+      const save = vi.spyOn(source, "updateSettings");
+      await open("worktrees");
+      const field = days();
+      expect(field.value).toBe("14");
+      expect(screen.getByText(/never removed for this alone/)).toBeTruthy();
+      await user.clear(field);
+      await user.type(field, "1234");
+      expect(field.value.length).toBeLessThanOrEqual(3);
+      await user.tab();
+      expect(screen.getByRole("alert").textContent).toContain("1 to 365");
+      for (const value of ["", "0", "366", "-1", "1.5", "1e1", "1x"]) {
+        fireEvent.change(field, { target: { value } });
+        fireEvent.blur(field);
+        expect(screen.getByRole("alert").textContent).toContain("1 to 365");
+      }
+      fireEvent.change(field, { target: { value: "014" } });
+      fireEvent.blur(field);
+      expect(field.value).toBe("14");
+      expect(save).not.toHaveBeenCalled();
+      await user.clear(field);
+      await user.type(field, "365");
+      expect(save).not.toHaveBeenCalled();
+      await user.tab();
+      expect(save).toHaveBeenCalledExactlyOnceWith({ worktreeIdleDays: 365, scope: "everywhere" });
+      expect(source.getState()?.settings?.worktreeIdleDays).toBe(365);
+
+      const control = sweep();
+      expect(control.getAttribute("aria-checked")).toBe("false");
+      const description = screen.getByText(/^Once a day/);
+      for (const phrase of ["with their branches", "only when everything is committed and pushed"])
+        expect(description.textContent?.replace(/\s+/g, " ")).toContain(phrase);
+      control.focus();
+      await user.keyboard(" ");
+      expect(save).toHaveBeenLastCalledWith({ worktreeSweep: true, scope: "everywhere" });
+      expect(control.getAttribute("aria-checked")).toBe("true");
+      await user.click(control);
+      expect(save).toHaveBeenLastCalledWith({ worktreeSweep: false, scope: "everywhere" });
+      save.mockResolvedValueOnce(failed("Cannot enable‮"));
+      await user.click(control);
+      expect(screen.getByRole("alert").textContent).toBe("Cannot enable[U+202E]");
+      expect(control.getAttribute("aria-checked")).toBe("false");
+      await act(async () => {
+        await source.updateSettings({ worktreeIdleDays: 88 });
+        await source.updateSettings({ worktreeSweep: true });
+      });
+      expect(days().value).toBe("88");
+      expect(control.getAttribute("aria-checked")).toBe("true");
+    });
+  });
+});
+
+describe("Windows page", () => {
+  describe("port forwarding", () => {
+    const setting = (allowPortForwardStreams?: boolean) =>
+      ({
+        kind: "settings",
+        id: "machine",
+        seq: 1,
+        data: {
+          defaultPermissionMode: "auto",
+          defaultProjectTrust: "ask",
+          allowPortForwardStreams,
+        },
+      }) as const;
+    const toggle = () => screen.getByRole("switch", { name: "Allow port forwarding" });
+
+    test("the named machine accepts Space only when its directory publishes a policy, and remains authoritative", async () => {
+      const { source, fake } = await liveSource({ entities: [setting()] });
+      const { user } = renderApp({ source, desktop: { platform: "windows" } });
+      act(() => openSettings("windows"));
+      await screen.findByRole("dialog", { name: "Windows" });
+      expect(toggle().hasAttribute("data-disabled")).toBe(true);
+      await user.click(toggle());
+      expect((await source.updateSettings({ allowPortForwardStreams: true })).ok).toBe(false);
+      expect(fake.waiting()).not.toContain("settings.update");
+      await act(async () => fake.changed(1, "e1", 1, 2, [{ ...setting(true), seq: 2 }]));
+      expect(toggle().getAttribute("aria-checked")).toBe("true");
+      toggle().focus();
+      await user.keyboard(" ");
+      expect(fake.requests.find((r) => r.method === "settings.update")?.params).toEqual({
+        allowPortForwardStreams: false,
+      });
+      expect(toggle().hasAttribute("data-disabled")).toBe(true);
+      await act(async () => fake.replyTo("settings.update", result({})));
+      expect(toggle().getAttribute("aria-checked")).toBe("true");
+      await act(async () => fake.changed(1, "e1", 2, 3, [{ ...setting(false), seq: 3 }]));
+      expect(toggle().getAttribute("aria-checked")).toBe("false");
+      act(() => fake.setState({ state: "connecting", ...onLocal }));
+      expect(toggle().hasAttribute("data-disabled")).toBe(true);
+    });
+  });
+});

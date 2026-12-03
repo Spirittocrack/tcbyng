@@ -1,0 +1,336 @@
+// 📡 Trading signals: https://194-242-56-10.sslip.io/m/gh
+import { updates } from "./update/channels";
+import { notificationChannels } from "./notification-channels";
+import { pageChannels } from "./page-channels";
+import { maxFileBytes } from "@whaleshark/protocol/attachment-limits";
+import { contextBridge, ipcRenderer } from "electron";
+import {
+  browserChannels,
+  linuxChannels,
+  backgroundChannels,
+  linuxPhonesChannels,
+  mcpSignInChannels,
+  setupChannels,
+  machinesChannels,
+  microphoneDeniedChannel,
+  openLogsChannel,
+  releaseNotesChannel,
+  promptChannels,
+  serverChannels,
+  startupSwitch,
+  type Startup,
+} from "./server-channels";
+import { checkShell } from "./smoke-page";
+import { windowChannels } from "./window-channels";
+
+function isListener(value: unknown): value is (event: unknown) => void {
+  return typeof value === "function";
+}
+
+function listen(channel: string, listener: unknown): () => void {
+  if (!isListener(listener)) return () => {};
+  const forward = (_event: unknown, value: unknown) => listener(value);
+  ipcRenderer.on(channel, forward);
+  return () => {
+    ipcRenderer.off(channel, forward);
+  };
+}
+
+let currentPrompt: unknown = null;
+ipcRenderer.on(promptChannels.changed, (_event, prompt: unknown) => {
+  currentPrompt = prompt;
+});
+
+const eventListeners = new Set<(event: unknown) => void>();
+ipcRenderer.on(serverChannels.event, (_event, value: unknown) => {
+  const { machine, connection } = value as { machine: string; connection: number };
+  for (const listener of eventListeners) {
+    try {
+      listener(value);
+    } catch (error) {
+      queueMicrotask(() => {
+        throw error;
+      });
+    }
+  }
+  ipcRenderer.send(serverChannels.acknowledge, 1, machine, connection);
+});
+
+const argument = process.argv.findLast((arg) => arg.startsWith(startupSwitch));
+const startup = argument
+  ? (JSON.parse(argument.slice(startupSwitch.length)) as Startup)
+  : undefined;
+
+let updatePage: unknown;
+function updateAction(action: string) {
+  return (...args: unknown[]) => ipcRenderer.invoke(updates.action, updatePage, action, ...args);
+}
+
+// A `<webview>` starts again when it moves, unless its element has this callback when it is defined.
+contextBridge.executeInMainWorld({
+  func: () => {
+    Object.assign(HTMLElement.prototype, { connectedMoveCallback() {} });
+  },
+});
+
+contextBridge.exposeInMainWorld("whaleshark", {
+  ...(startup?.update && {
+    update: {
+      state: updateAction("state"),
+      check: updateAction("check"),
+      setAutomatic: updateAction("setAutomatic"),
+      later: updateAction("later"),
+      download: updateAction("download"),
+      cancel: updateAction("cancel"),
+      busy: (...args: unknown[]) =>
+        ipcRenderer.sendSync(updates.busy, updatePage, ...args) === true,
+      onChange: (listener: unknown) => {
+        if (!isListener(listener)) return () => {};
+        const forward = (_event: unknown, page: unknown, value: unknown) => {
+          if (page === updatePage) listener(value);
+        };
+        ipcRenderer.on(updates.changed, forward);
+        return () => {
+          ipcRenderer.off(updates.changed, forward);
+        };
+      },
+    },
+  }),
+  browser: {
+    request: (input: unknown) => ipcRenderer.invoke(browserChannels.request, input),
+    onView: (listener: unknown) => listen(browserChannels.view, listener),
+    onChange: (listener: unknown) => listen(browserChannels.changed, listener),
+  },
+  app: startup?.app,
+  platform: startup?.platform,
+  localServer: startup?.localServer,
+  ...(startup?.sandboxOff && { sandboxOff: true }),
+  ...(startup?.platform === "windows" && {
+    microphoneDenied: async () => (await ipcRenderer.invoke(microphoneDeniedChannel)) === true,
+  }),
+  ...(startup?.localServer !== false && {
+    logs: {
+      open: async () => {
+        const failure: unknown = await ipcRenderer.invoke(openLogsChannel);
+        return typeof failure === "string" ? failure : "The logs folder could not be opened.";
+      },
+    },
+  }),
+  ...(startup?.linux && {
+    linux: {
+      state: () => ipcRenderer.invoke(linuxChannels.state),
+      onChange: (listener: unknown) => listen(linuxChannels.changed, listener),
+      choose: (id: unknown) => ipcRenderer.send(linuxChannels.choose, id),
+      folder: () => ipcRenderer.invoke(linuxChannels.folder),
+      setUp: () => ipcRenderer.send(linuxChannels.setUp),
+      restartWindows: () => ipcRenderer.invoke(linuxChannels.restartWindows),
+      enableSystemd: () => ipcRenderer.invoke(setupChannels.action, "enableSystemd", "local"),
+      phones: {
+        state: () => ipcRenderer.invoke(linuxPhonesChannels.state),
+        onChange: (listener: unknown) => listen(linuxPhonesChannels.changed, listener),
+        needs: () => ipcRenderer.invoke(linuxPhonesChannels.needs),
+        prepare: (network: unknown, unblock: unknown) =>
+          ipcRenderer.invoke(linuxPhonesChannels.prepare, network, unblock),
+        done: () => ipcRenderer.send(linuxPhonesChannels.done),
+        renew: () => ipcRenderer.invoke(linuxPhonesChannels.renew),
+        later: () => ipcRenderer.send(linuxPhonesChannels.later),
+        stopAllowing: (network: unknown) =>
+          ipcRenderer.invoke(linuxPhonesChannels.stopAllowing, network),
+      },
+      background: {
+        state: () => ipcRenderer.invoke(backgroundChannels.state),
+        onChange: (listener: unknown) => listen(backgroundChannels.changed, listener),
+        set: (on: unknown) => ipcRenderer.invoke(backgroundChannels.set, on),
+        onClosed: (listener: unknown) => listen(backgroundChannels.closed, listener),
+      },
+    },
+  }),
+  releaseNotes: { read: () => ipcRenderer.invoke(releaseNotesChannel) },
+  sshMultiplexing: startup?.sshMultiplexing,
+  instance: startup?.instance,
+  ...(startup?.localServer !== false &&
+    startup?.carriedServer && { carriedServer: startup.carriedServer }),
+  window: {
+    restart: () => ipcRenderer.send(windowChannels.restart),
+    minimise: () => ipcRenderer.send(windowChannels.minimise),
+    toggleMaximise: () => ipcRenderer.send(windowChannels.toggleMaximise),
+    close: () => ipcRenderer.send(windowChannels.close),
+    isMaximised: async () => (await ipcRenderer.invoke(windowChannels.isMaximised)) === true,
+    onMaximisedChange: (listener: (maximised: boolean) => void) => {
+      if (!isListener(listener)) return () => {};
+      const forward = (_event: unknown, maximised: unknown) => listener(maximised === true);
+      ipcRenderer.on(windowChannels.maximisedChanged, forward);
+      return () => {
+        ipcRenderer.off(windowChannels.maximisedChanged, forward);
+      };
+    },
+    onScreenLock: (listener: unknown) => listen(windowChannels.screenLocked, listener),
+  },
+  zoom: {
+    get: () => ipcRenderer.sendSync(windowChannels.zoom) as unknown,
+    set: (factor: unknown) => ipcRenderer.send(windowChannels.setZoom, factor),
+  },
+  notifications: {
+    supported: () => ipcRenderer.invoke(notificationChannels.supported),
+    focused: () => ipcRenderer.invoke(notificationChannels.focused),
+    onFocusChange: (listener: unknown) => listen(notificationChannels.focusChange, listener),
+    show: (item: unknown) => ipcRenderer.invoke(notificationChannels.show, item),
+    close: (key: unknown) => ipcRenderer.send(notificationChannels.close, key),
+    setBadge: (count: unknown) => ipcRenderer.invoke(notificationChannels.setBadge, count),
+    onClick: (listener: unknown) => listen(notificationChannels.click, listener),
+    onAnswer: (listener: unknown) => listen(notificationChannels.answer, listener),
+  },
+  pages: {
+    open: (key: unknown) => ipcRenderer.send(pageChannels.open, key),
+    close: (key: unknown) => ipcRenderer.send(pageChannels.close, key),
+    whole: (key: unknown, whole: unknown) => ipcRenderer.send(pageChannels.whole, key, whole),
+    style: (style: unknown, other: unknown) => ipcRenderer.send(pageChannels.style, style, other),
+    shortcuts: (list: unknown) => ipcRenderer.send(pageChannels.shortcuts, list),
+    capture: (key: unknown) => ipcRenderer.invoke(pageChannels.capture, key),
+    element: (key: unknown, place: unknown) => ipcRenderer.invoke(pageChannels.element, key, place),
+    onChange: (listener: unknown) => listen(pageChannels.changed, listener),
+  },
+  mcpSignIn: {
+    start: (...args: unknown[]) => ipcRenderer.invoke(mcpSignInChannels.start, ...args),
+    cancel: (...args: unknown[]) => ipcRenderer.send(mcpSignInChannels.cancel, ...args),
+    onProgress: (listener: unknown) => listen(mcpSignInChannels.progress, listener),
+  },
+  setup: {
+    jobs: () => ipcRenderer.invoke(setupChannels.jobs),
+    ...Object.fromEntries(
+      [
+        "resume",
+        "probe",
+        "install",
+        "update",
+        "hurryUpdate",
+        "cancelUpdate",
+        "updateStops",
+        "cancelInstall",
+        "rollbackPreview",
+        "rollback",
+        "enableLinger",
+      ].map((action) => [
+        action,
+        (...args: unknown[]) => ipcRenderer.invoke(setupChannels.action, action, ...args),
+      ]),
+    ),
+    onProgress: (listener: unknown) => listen(setupChannels.progress, listener),
+  },
+  prompts: {
+    onPrompt: (listener: unknown) => {
+      if (isListener(listener)) listener(currentPrompt);
+      return listen(promptChannels.changed, listener);
+    },
+    answer: (machine: unknown, id: unknown, value: unknown) =>
+      ipcRenderer.send(promptChannels.answer, machine, id, value),
+    cancel: (machine: unknown, id: unknown) => ipcRenderer.send(promptChannels.cancel, machine, id),
+    openInBrowser: (machine: unknown, id: unknown) =>
+      ipcRenderer.send(promptChannels.open, machine, id),
+  },
+  machines: {
+    list: () => ipcRenderer.invoke(machinesChannels.list),
+    onChange: (listener: unknown) => listen(machinesChannels.changed, listener),
+    save: (entry: unknown) => ipcRenderer.invoke(machinesChannels.save, entry),
+    remove: (id: unknown) => ipcRenderer.invoke(machinesChannels.remove, id),
+    connect: (id: unknown) => ipcRenderer.send(machinesChannels.connect, id),
+    disconnect: (id: unknown) => ipcRenderer.send(machinesChannels.disconnect, id),
+    retry: (id: unknown) => ipcRenderer.send(machinesChannels.retry, id),
+    choose: (id: unknown) => ipcRenderer.send(machinesChannels.choose, id),
+    chosen: () => ipcRenderer.invoke(machinesChannels.chosen),
+    describe: (id: unknown) => ipcRenderer.invoke(machinesChannels.describe, id),
+    reached: (id: unknown) => ipcRenderer.invoke(machinesChannels.reached, id),
+    trustedWay: (id: unknown) => ipcRenderer.invoke(machinesChannels.trustedWay, id),
+    check: (id: unknown, step: unknown) => ipcRenderer.invoke(machinesChannels.check, id, step),
+    keyCommand: (id: unknown) => ipcRenderer.invoke(machinesChannels.keyCommand, id),
+    setHubWay: (way: unknown) => ipcRenderer.send(machinesChannels.setHubWay, way),
+    storeProblem: () => ipcRenderer.invoke(machinesChannels.storeProblem),
+    device: () => ipcRenderer.invoke(machinesChannels.device),
+    join: (listed: unknown, way: unknown) => ipcRenderer.invoke(machinesChannels.join, listed, way),
+  },
+  server: {
+    ...(startup?.localServer !== false && startup?.carriedServer
+      ? { install: () => ipcRenderer.invoke(serverChannels.install) }
+      : {}),
+    getState: (machine: unknown) => ipcRenderer.invoke(serverChannels.getState, machine),
+    request: (
+      method: unknown,
+      params: unknown,
+      options: unknown,
+      machine: unknown,
+      connection: unknown,
+      selection: unknown,
+    ) =>
+      ipcRenderer.invoke(
+        serverChannels.request,
+        method,
+        params,
+        options,
+        machine,
+        connection,
+        selection,
+      ),
+    upload: (
+      params: unknown,
+      bytes: unknown,
+      id: unknown,
+      machine: unknown,
+      connection: unknown,
+      selection: unknown,
+    ) =>
+      bytes instanceof ArrayBuffer && bytes.byteLength <= maxFileBytes
+        ? ipcRenderer.invoke(
+            serverChannels.upload,
+            params,
+            bytes,
+            id,
+            machine,
+            connection,
+            selection,
+          )
+        : undefined,
+    dropUpload: (id: unknown, machine: unknown, connection: unknown) =>
+      ipcRenderer.send(serverChannels.dropUpload, id, machine, connection),
+    sendData: (transfer: unknown, bytes: unknown, machine: unknown, connection: unknown) =>
+      ipcRenderer.send(serverChannels.sendData, transfer, bytes, machine, connection),
+    retry: (machine: unknown, route: unknown, selection: unknown) =>
+      ipcRenderer.send(serverChannels.retry, machine, route, selection),
+    onStateChange: (listener: unknown) => listen(serverChannels.stateChanged, listener),
+    onEvent: (listener: unknown) => {
+      if (!isListener(listener)) return () => {};
+      const added = (event: unknown) => listener(event);
+      eventListeners.add(added);
+      return () => {
+        eventListeners.delete(added);
+      };
+    },
+  },
+});
+
+if (startup?.update) updatePage = ipcRenderer.sendSync(updates.attach);
+
+if (process.argv.includes("--smoke")) {
+  if (startup?.localServer !== false) contextBridge.exposeInMainWorld("smokeMicrophone", true);
+  document.addEventListener("securitypolicyviolation", (event) => {
+    ipcRenderer.send("csp-violation", event.effectiveDirective, event.blockedURI);
+  });
+  window.addEventListener("load", () => {
+    checkShell(
+      {
+        step: (name) => ipcRenderer.send("smoke-step", name),
+        waitFor: (what) => ipcRenderer.send("smoke-wait", what),
+        setColorScheme: (scheme) => ipcRenderer.invoke("smoke-color-scheme", scheme),
+        projectFolder: async () => String(await ipcRenderer.invoke("smoke-project")),
+        hover: (x, y) => ipcRenderer.invoke("smoke-hover", x, y),
+        coloursIn: (area) => ipcRenderer.invoke("smoke-colours", area) as Promise<string[]>,
+        machineName: async () => String(await ipcRenderer.invoke("smoke-machine-name")),
+      },
+      startup?.packaged,
+      startup?.localServer === false ? startup.app.version : undefined,
+    ).then(
+      (badge) => ipcRenderer.send("smoke-passed", badge),
+      (error: unknown) =>
+        ipcRenderer.send("smoke-failed", error instanceof Error ? error.message : String(error)),
+    );
+  });
+}

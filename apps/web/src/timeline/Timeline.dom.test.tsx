@@ -1,0 +1,2729 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { itemExamples, timelineItemSchema } from "@whaleshark/protocol";
+import { Profiler } from "react";
+import { afterEach, beforeEach, describe, expect, onTestFinished, test, vi } from "vite-plus/test";
+import { App } from "../App";
+import { createMockDictationSource } from "../dictation/mock-source";
+import { DictationProvider } from "../dictation/source";
+import type { FileChange, Hunk } from "../diff";
+import { createMockGitSource } from "../git/mock-source";
+import { resetHistory, showView } from "../history/history";
+import { initLayout } from "../layout/layout";
+import { createMachinesStore } from "../machines/store";
+import { listAgents, useListAgentsWhenShown } from "../new-session/agents";
+import type { RequestRecord } from "../requests/model";
+import {
+  SourceProvider,
+  type TimelineListener,
+  useSource,
+  useSourceState,
+  type Session,
+  failed,
+  ok,
+  type Outcome,
+  timelineItem,
+} from "../sessions";
+import { mergedSource } from "../sessions/merged-source";
+import { createMockSource, type ItemDraft, olderPageDelay, type Script } from "../sessions/mock";
+import { addedFile } from "../sessions/sample-tools";
+import { resetOverlays } from "../shell/overlays";
+import { createMockTerminalSource } from "../terminals/mock-source";
+import { record } from "../terminals/test-data";
+import {
+  type AgentSource,
+  agentWith,
+  createAgentSource,
+  deferred,
+  openSession,
+} from "../test/agents";
+import { renderApp, setWindowSize } from "../test/app";
+import { fakeMachines, localSummary } from "../test/machines";
+import { approvalRequest, questionRequest } from "../test/requests";
+import { agent, connectedState, fakeServer, machine, result, sessionEntity } from "../test/server";
+import { project, session, T0 } from "../test/sessions";
+import { agentItem, compactionItem, toolItem, userItem } from "../test/timeline";
+import { initAppearance } from "../theme";
+import { errorLimit } from "./CompactionLine";
+import { type EditCall, EditCards, FileActivity } from "./EditCards";
+import { TimelineEntry } from "./Items";
+import { ClockAhead } from "./Jobs";
+import { ReaderItems, useReader } from "./ReaderControls";
+import { Menu } from "../ui/Menu";
+import { RequestLine } from "./RequestLine";
+import { Timeline } from "./Timeline";
+import type {
+  AgentSwitch,
+  RequestItem,
+  SubagentItem,
+  Thinking,
+  TimelineItem,
+  Tool,
+  ToolStatus,
+} from "./model";
+import { checkName, type FileCall, readerRows, turnNames, withRequest } from "./reader";
+import { rowsOf } from "./rows-on-page";
+import { pathInside, SessionFolderProvider } from "./session-folder";
+import { restoreRealTimers } from "../test/timers";
+
+function draw(item: TimelineItem) {
+  return render(<TimelineEntry item={item} header={false} now={T0} />);
+}
+
+const article = () => screen.getByRole("article");
+
+async function openMessages(user: ReturnType<typeof renderApp>["user"]) {
+  await user.click(await screen.findByRole("button", { name: "Session menu" }));
+  await user.click(await screen.findByRole("menuitem", { name: "Your messages" }));
+}
+
+describe("tool lines", () => {
+  const esc = "\u001b";
+  const tools: Record<Exclude<Tool["kind"], "edit">, Tool> = {
+    command: { kind: "command", command: "pnpm build", output: null, exitCode: null },
+    read: { kind: "read", path: "src/tunnel.ts", lines: { first: 10, last: 40 } },
+    search: {
+      kind: "search",
+      query: "keepalive",
+      path: "packages/ssh",
+      results: null,
+      output: null,
+    },
+    fetch: { kind: "fetch", url: "https://example.com/health", output: null },
+    other: { kind: "other", name: "update_plan", summary: "3 steps", input: null, output: null },
+  };
+  const verbs: Record<keyof typeof tools, readonly [string, string]> = {
+    command: ["Running", "Ran"],
+    read: ["Reading", "Read"],
+    search: ["Searching", "Searched"],
+    fetch: ["Fetching", "Fetched"],
+    other: ["update_plan", "update_plan"],
+  };
+  const subjects: Record<keyof typeof tools, string> = {
+    command: "pnpm build",
+    read: "src/tunnel.ts lines 10–40",
+    search: "keepalive in packages/ssh",
+    fetch: "https://example.com/health",
+    other: "3 steps",
+  };
+  const subject = () => article().querySelector("[data-subject]")!;
+  const end = () => article().querySelector("[data-end]");
+  const status = () => article().querySelector("[data-status]")!.getAttribute("data-status");
+
+  test("a running line leaves out what the step waited for an answer", () => {
+    const time = Date.now() - 600_000;
+    draw(toolItem(1, tools.command, "running", { time, waited: 535_000 }));
+    expect(article().textContent).toMatch(/1m\s*0?5s/);
+  });
+
+  test("a running line shows its time from 10 seconds on, by the clock of the server", () => {
+    vi.useFakeTimers({ now: T0 });
+    const line = (time: number, ahead = 0) => (
+      <ClockAhead value={ahead}>
+        <TimelineEntry item={toolItem(1, tools.command, "running", { time })} now={T0} />
+      </ClockAhead>
+    );
+    const { rerender } = render(line(T0));
+    act(() => void vi.advanceTimersByTime(9_000));
+    expect(article().textContent).not.toMatch(/\ds/);
+    act(() => void vi.advanceTimersByTime(1_000));
+    expect(article().textContent).toContain("10s");
+    rerender(line(T0 + 60_000, 60_000));
+    expect(article().textContent).toContain("10s");
+    restoreRealTimers();
+  });
+
+  test("each kind of line shows its verb and subject, and no duration when it was short", () => {
+    for (const kind of Object.keys(tools) as Array<keyof typeof tools>) {
+      const { rerender, unmount } = draw(toolItem(1, tools[kind], "running"));
+      expect(status()).toBe("running");
+      expect(article().textContent).toContain(verbs[kind][0]);
+      expect(subject().textContent).toBe(subjects[kind]);
+      expect(end()?.textContent ?? "").toBe("");
+      rerender(
+        <TimelineEntry
+          item={toolItem(1, tools[kind], "done", { rev: 2 })}
+          header={false}
+          now={T0}
+        />,
+      );
+      expect(status()).toBe("done");
+      expect(article().textContent).toContain(verbs[kind][1]);
+      expect(subject().textContent).toBe(subjects[kind]);
+      expect(end()).toBeNull();
+      unmount();
+    }
+  });
+
+  test("the subject and right end show only what the tool has, and a line with nothing to show is not a button", () => {
+    const shows = (item: TimelineItem, subjectText: string | null, ending: string) => {
+      const { unmount } = draw(item);
+      if (subjectText !== null) expect(subject().textContent).toBe(subjectText);
+      expect(end()?.textContent ?? "").toBe(ending);
+      if (item.kind === "tool" && item.tool.kind === "search") {
+        expect(screen.queryByRole("button")).toBeNull();
+      }
+      unmount();
+    };
+    shows(
+      toolItem(1, { ...tools.command, exitCode: 2 } as Tool, "failed", { duration: 12_400 }),
+      null,
+      "Exit 212s",
+    );
+    shows(
+      toolItem(1, { ...tools.command, exitCode: 0 } as Tool, "done", { duration: 125_000 }),
+      null,
+      "2m 05s",
+    );
+    for (const [results, words] of [
+      [12, "12 results"],
+      [1, "1 result"],
+      [0, "No results"],
+    ] as const) {
+      shows(toolItem(1, { ...tools.search, results } as Tool), null, words);
+    }
+    shows(toolItem(1, { kind: "read", path: "a.ts", lines: null }), "a.ts", "");
+    const { unmount } = draw(toolItem(1, { ...tools.other, summary: null } as Tool));
+    expect(subject().textContent).toBe("");
+    expect(article().textContent).toContain("update_plan");
+    unmount();
+    draw(toolItem(1, tools.other, "declined"));
+    expect(article().textContent).toContain("update_plan");
+    expect(end()!.textContent).toBe("Declined");
+  });
+
+  test("the accessible name holds the verb, the subject, the status and the right end", () => {
+    const { unmount } = draw(toolItem(1, { ...tools.command, output: "ok" } as Tool, "running"));
+    expect(screen.getByRole("button", { name: "Running pnpm build, running" })).toBeTruthy();
+    unmount();
+    for (const ended of ["done", "failed"] as const) {
+      const { unmount: next } = draw(
+        toolItem(1, { ...tools.search, results: 12, output: "a" } as Tool, ended),
+      );
+      expect(
+        screen.getByRole("button", {
+          name: `Searched keepalive in packages/ssh, ${ended}, 12 results`,
+        }),
+      ).toBeTruthy();
+      next();
+    }
+    for (const [ended, word] of [
+      ["declined", "Declined"],
+      ["cancelled", "Cancelled"],
+    ] as const) {
+      const { unmount: next } = draw(
+        toolItem(1, { ...tools.search, results: 12, output: "a" } as Tool, ended),
+      );
+      expect(
+        screen.getByRole("button", { name: `${word} keepalive in packages/ssh, 12 results` }),
+      ).toBeTruthy();
+      expect(article().textContent).not.toContain("Searched");
+      next();
+    }
+    draw(toolItem(1, { ...tools.command, output: "x", exitCode: 2 } as Tool, "failed"));
+    expect(screen.getByRole("button", { name: "Ran pnpm build, failed, Exit 2" })).toBeTruthy();
+  });
+
+  describe("details", () => {
+    const withOutput = (output: string) =>
+      toolItem(1, { kind: "command", command: "pnpm test", output, exitCode: 0 });
+
+    test("a line with output opens and closes on click, Enter and Space, starting closed", async () => {
+      const user = userEvent.setup();
+      draw(withOutput("all passed"));
+      const button = screen.getByRole("button", { name: "Ran pnpm test, done" });
+      const details = document.getElementById(button.getAttribute("aria-controls")!)!;
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      expect(details.hidden).toBe(true);
+      await user.click(button);
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      expect(details.hidden).toBe(false);
+      expect(details.querySelector("[data-input]")!.textContent).toBe("pnpm test");
+      expect(details.querySelector("[data-output]")!.textContent).toBe("all passed");
+      await user.click(button);
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+      button.focus();
+      await user.keyboard("{Enter}");
+      expect(button.getAttribute("aria-expanded")).toBe("true");
+      await user.keyboard(" ");
+      expect(button.getAttribute("aria-expanded")).toBe("false");
+    });
+
+    test("only a manual reveal animates, keeping the same panel as the output grows", async () => {
+      const entry = (output: string) => <TimelineEntry item={withOutput(output)} now={T0} full />;
+      const { rerender } = render(entry("first"));
+      const button = screen.getByRole("button", { name: /pnpm test/ });
+      const panel = document.getElementById(button.getAttribute("aria-controls")!)!;
+      expect(panel.hidden).toBe(false);
+      expect(panel.hasAttribute("data-timeline-reveal")).toBe(false);
+      await userEvent.click(button);
+      expect(panel.hidden).toBe(true);
+      expect(panel.querySelector("[tabindex]")).toBeNull();
+      await userEvent.click(button);
+      expect(panel.hasAttribute("data-timeline-reveal")).toBe(true);
+      rerender(entry("first\nsecond"));
+      expect(panel.querySelector("[data-output]")!.textContent).toBe("first\nsecond");
+      expect(document.activeElement).toBe(button);
+    });
+
+    test("a search, a fetch or another tool shows its input, then its output, and a command all its lines", async () => {
+      const user = userEvent.setup();
+      const { unmount } = draw(
+        toolItem(1, { kind: "other", name: "t", summary: null, input: '{"a":1}', output: "done" }),
+      );
+      await user.click(screen.getByRole("button"));
+      expect(article().querySelector("[data-input]")!.textContent).toBe('{"a":1}');
+      expect(article().querySelector("[data-output]")!.textContent).toBe("done");
+      unmount();
+      const second = draw(toolItem(1, { kind: "fetch", url: "https://x.test", output: "ok" }));
+      await user.click(screen.getByRole("button"));
+      expect(article().querySelector("[data-input]")!.textContent).toBe("https://x.test");
+      second.unmount();
+      const command = "docker run \\\n  --rm whaleshark";
+      draw(toolItem(1, { kind: "command", command, output: null, exitCode: 0 }));
+      expect(article().querySelector("[data-subject]")!.textContent).toBe("docker run \\");
+      await user.click(screen.getByRole("button"));
+      expect(article().querySelector("[data-input]")!.textContent).toBe(command);
+    });
+
+    test("an output longer than 2,000 lines shows its last 2,000 below a note, and colour codes are removed", async () => {
+      const user = userEvent.setup();
+      const output = Array.from({ length: 2300 }, (_, index) => `line ${index + 1}`).join("\n");
+      const { unmount } = draw(withOutput(output));
+      await user.click(screen.getByRole("button"));
+      const shown = article().querySelector("[data-output]")!.textContent!.split("\n");
+      expect(shown).toHaveLength(2000);
+      expect(shown[0]).toBe("line 301");
+      expect(shown.at(-1)).toBe("line 2300");
+      expect(screen.getByText("Earlier output not shown")).toBeTruthy();
+      unmount();
+      draw(withOutput(`${esc}[32m✓${esc}[39m 14 passed\r\n${esc}[2mdone${esc}[22m`));
+      await user.click(screen.getByRole("button"));
+      expect(article().querySelector("[data-output]")!.textContent).toBe("✓ 14 passed\ndone");
+      expect(screen.queryByText("Earlier output not shown")).toBeNull();
+    });
+
+    test("the box of a running command follows its end until the user scrolls it up", async () => {
+      const running = (output: string, rev: number) =>
+        toolItem(1, { kind: "command", command: "pnpm test", output, exitCode: null }, "running", {
+          rev,
+        });
+      const lines = (count: number) => Array.from({ length: count }, (_, i) => `l${i}`).join("\n");
+      const { rerender } = draw(running(lines(5), 1));
+      await userEvent.click(screen.getByRole("button"));
+      const box = screen.getByRole("region", { name: "Details" });
+      let height = 1000;
+      let top = 0;
+      Object.defineProperties(box, {
+        scrollHeight: { configurable: true, get: () => height },
+        clientHeight: { configurable: true, get: () => 320 },
+        scrollTop: {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => {
+            top = Math.max(0, Math.min(value, height - 320));
+          },
+        },
+      });
+      const update = (count: number, rev: number) =>
+        rerender(<TimelineEntry item={running(lines(count), rev)} header={false} now={T0} />);
+      height = 1200;
+      update(6, 2);
+      expect(top).toBe(880);
+      fireEvent.wheel(box, { deltaY: -100 });
+      top = 500;
+      fireEvent.scroll(box);
+      height = 1400;
+      update(7, 3);
+      expect(top).toBe(500);
+      fireEvent.wheel(box, { deltaY: 100 });
+      top = 1080;
+      fireEvent.scroll(box);
+      height = 1600;
+      update(8, 4);
+      expect(top).toBe(1280);
+    });
+
+    test("scrolling inside the box is kept from the timeline, until the box is at its end", () => {
+      const outer = { wheel: 0 };
+      const { container } = render(
+        <div onWheel={() => outer.wheel++}>
+          <TimelineEntry
+            item={toolItem(1, { kind: "command", command: "x", output: "a", exitCode: 0 })}
+            header={false}
+            now={T0}
+          />
+        </div>,
+      );
+      act(() => screen.getByRole("button").click());
+      const box = within(container).getByRole("region", { name: "Details" });
+      let top = 100;
+      Object.defineProperties(box, {
+        scrollHeight: { configurable: true, get: () => 1000 },
+        clientHeight: { configurable: true, get: () => 320 },
+        scrollTop: {
+          configurable: true,
+          get: () => top,
+          set: (value: number) => {
+            top = value;
+          },
+        },
+      });
+      fireEvent.wheel(box, { deltaY: -100 });
+      expect(outer.wheel).toBe(0);
+      top = 0;
+      fireEvent.wheel(box, { deltaY: -100 });
+      expect(outer.wheel).toBe(1);
+    });
+  });
+});
+
+describe("a compaction line", () => {
+  const words = () => article().querySelector("[data-words]")!.textContent;
+  const tokens = () => article().querySelector("[data-tokens]")?.textContent ?? null;
+
+  test("says what happened, with the tokens when both are known, and is not a button", () => {
+    for (const [fields, said, change] of [
+      [{ status: "running" }, "Compacting the conversation", null],
+      [{ status: "done" }, "Compacted the conversation", "84,000 → 12,000 tokens"],
+      [{ status: "done", tokensBefore: null }, "Compacted the conversation", null],
+      [{ status: "done", tokensAfter: null }, "Compacted the conversation", null],
+      [{ status: "cancelled" }, "Compaction cancelled", null],
+      [
+        { status: "done", automatic: true },
+        "Compacted the conversation automatically",
+        "84,000 → 12,000 tokens",
+      ],
+      [{ status: "running", automatic: true }, "Compacting the conversation automatically", null],
+      [{ status: "cancelled", automatic: true }, "Compaction cancelled automatically", null],
+    ] as Array<[Parameters<typeof compactionItem>[1], string, string | null]>) {
+      const { unmount } = draw(compactionItem(1, fields));
+      expect(words()).toBe(said);
+      expect(tokens()).toBe(change);
+      if (change) expect(article().textContent).toContain(`${said}, ${change}`);
+      expect(screen.queryByRole("button")).toBeNull();
+      unmount();
+    }
+  });
+
+  test("is a disclosure button when failed, which opens to its error drawn as text with hidden characters made visible, cut to a limit", async () => {
+    const user = userEvent.setup();
+    const { unmount } = draw(
+      compactionItem(1, { status: "failed", error: "The agent ran out of room." }),
+    );
+    const button = screen.getByRole("button", { name: "Compaction failed" });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(screen.queryByText("The agent ran out of room.")).toBeNull();
+    await user.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByText("The agent ran out of room.")).toBeTruthy();
+    expect(document.getElementById(button.getAttribute("aria-controls")!)!.hidden).toBe(false);
+    await user.click(button);
+    expect(screen.queryByText("The agent ran out of room.")).toBeNull();
+    unmount();
+    draw(compactionItem(1, { status: "failed", error: `bad‮text ${"e".repeat(errorLimit)}` }));
+    const long = screen.getByRole("button", { name: "Compaction failed" });
+    await user.click(long);
+    const error = document.getElementById(long.getAttribute("aria-controls")!)!;
+    expect(error.querySelector("[data-hidden-character='U+202E']")).not.toBeNull();
+    expect(error.textContent!.endsWith("…")).toBe(true);
+    expect(error.textContent!.length).toBeLessThan(errorLimit + 20);
+  });
+});
+
+const openWork = (region: HTMLElement) =>
+  region
+    .querySelectorAll<HTMLElement>('[data-work][aria-expanded="false"]')
+    .forEach((line) => fireEvent.click(line));
+
+describe("edit cards", () => {
+  const lines = (added: number, removed: number): Hunk => ({
+    oldStart: 1,
+    newStart: 1,
+    lines: [
+      ...Array.from({ length: removed }, (_, i) => ({
+        kind: "removed" as const,
+        text: `old ${i}`,
+      })),
+      ...Array.from({ length: added }, (_, i) => ({ kind: "added" as const, text: `new ${i}` })),
+    ],
+  });
+  const changes: FileChange[] = [
+    {
+      change: "modified",
+      path: "packages/ssh/src/tunnel.ts",
+      binary: false,
+      hunks: [lines(48, 12)],
+    },
+    { change: "added", path: "test/reconnect.test.ts", binary: false, hunks: [lines(1, 0)] },
+    { change: "deleted", path: "src/fixed-retry.ts", binary: false, hunks: [lines(0, 6)] },
+    {
+      change: "renamed",
+      oldPath: "src/retry.ts",
+      path: "src/backoff.ts",
+      binary: false,
+      hunks: [lines(1, 1)],
+    },
+    { change: "renamed", oldPath: "docs/a.md", path: "docs/b.md", binary: false, hunks: [] },
+    { change: "added", path: "fixtures/drop.pcap", binary: true },
+  ];
+  const cards = (list = changes) =>
+    render(
+      <EditCards full edits={[toolItem(1, { kind: "edit", changes: list }, "done") as EditCall]} />,
+    );
+  const paths = () => [...article().querySelectorAll("bdi")].map((path) => path.textContent);
+  const file = (name: RegExp) => screen.getByRole("button", { name });
+  const shownLines = () => article().querySelectorAll("[data-line]").length;
+
+  test("one row per changed file, in order, with what happened to it, after the total", async () => {
+    cards();
+    expect(screen.getAllByRole("button")[0]!.textContent).toBe("6 files changed+50−19");
+    const more = screen.getByRole("button", { name: "Show 2 more files" });
+    expect(more.getAttribute("aria-expanded")).toBe("false");
+    await userEvent.click(more);
+    expect(more.getAttribute("aria-expanded")).toBe("true");
+    expect(paths()).toEqual([
+      "packages/ssh/src/tunnel.ts",
+      "test/reconnect.test.ts",
+      "src/fixed-retry.ts",
+      "src/retry.ts → src/backoff.ts",
+      "docs/a.md → docs/b.md",
+      "fixtures/drop.pcap",
+    ]);
+    expect(file(/^test\/reconnect/).textContent).toContain("New");
+    expect(file(/^fixtures/).textContent).toContain("New");
+    expect(file(/^src\/fixed-retry/).textContent).toContain("Deleted");
+    expect(file(/^packages/).textContent).toBe("packages/ssh/src/tunnel.ts+48−12");
+    expect(file(/^src\/retry/).title).toBe("src/retry.ts → src/backoff.ts");
+    await userEvent.click(screen.getByRole("button", { name: "Show fewer files" }));
+    expect(paths()).toHaveLength(4);
+  });
+
+  test("starts as one line that opens the files", async () => {
+    render(<EditCards edits={[toolItem(1, { kind: "edit", changes }, "done") as EditCall]} />);
+    const line = screen.getByRole("button");
+    expect(line.textContent).toBe("6 files changed+50−19");
+    expect(paths()).toEqual([]);
+    await userEvent.click(line);
+    expect(paths()).toHaveLength(4);
+  });
+
+  test("the group and its files control separate panels that close immediately", async () => {
+    const user = userEvent.setup();
+    cards();
+    const group = file(/6 files changed/);
+    const panel = document.getElementById(group.getAttribute("aria-controls")!)!;
+    const changed = file(/^packages/);
+    const diff = document.getElementById(changed.getAttribute("aria-controls")!)!;
+    expect(panel.contains(diff)).toBe(true);
+    expect(panel.hasAttribute("data-timeline-reveal")).toBe(false);
+    expect(diff.hidden).toBe(true);
+    await user.click(changed);
+    expect(diff.hidden).toBe(false);
+    expect(diff.querySelector("[data-line]")).not.toBeNull();
+    await user.click(group);
+    expect(panel.hidden).toBe(true);
+    expect(panel.querySelector("button")).toBeNull();
+    await user.keyboard("{Enter}");
+    expect(panel.hidden).toBe(false);
+    expect(file(/^packages/).getAttribute("aria-expanded")).toBe("false");
+    expect(document.activeElement).toBe(group);
+  });
+
+  test('diffs start closed, each row opens and closes its own, a binary change shows "Binary file", and a rename with no hunks cannot open', async () => {
+    cards();
+    expect(shownLines()).toBe(0);
+    const deleted = file(/^src\/fixed-retry/);
+    const modified = file(/^packages/);
+    for (const row of [deleted, modified]) expect(row.getAttribute("aria-expanded")).toBe("false");
+    await userEvent.click(deleted);
+    expect(deleted.getAttribute("aria-expanded")).toBe("true");
+    expect(shownLines()).toBe(6);
+    await userEvent.click(modified);
+    expect(shownLines()).toBe(26);
+    await userEvent.click(deleted);
+    expect(deleted.getAttribute("aria-expanded")).toBe("false");
+    expect(shownLines()).toBe(20);
+    await userEvent.click(screen.getByRole("button", { name: "Show 2 more files" }));
+    expect(screen.queryByText("Binary file")).toBeNull();
+    const binary = file(/^fixtures/);
+    expect(binary.textContent).not.toContain("+");
+    await userEvent.click(binary);
+    expect(screen.getByText("Binary file")).toBeTruthy();
+    expect(paths()[4]).toBe("docs/a.md → docs/b.md");
+    expect(screen.queryByRole("button", { name: /^docs/ })).toBeNull();
+  });
+
+  test("the line of an edit names its file and its status, and opens to its card", async () => {
+    for (const [status, word] of [
+      ["running", "running"],
+      ["done", null],
+      ["failed", "failed"],
+      ["declined", "declined"],
+      ["cancelled", "cancelled"],
+    ] as const) {
+      const { unmount } = render(
+        <TimelineEntry
+          item={toolItem(1, { kind: "edit", changes: [changes[0]!] }, status)}
+          now={T0}
+        />,
+      );
+      const line = screen.getByRole("button", { name: /^Edit/ });
+      expect(line.textContent).toBe("Edittunnel.ts packages/ssh/src" + (word ?? "+48−12"));
+      expect(line.querySelector("[data-status]")?.getAttribute("data-status")).toBe(status);
+      expect(line.getAttribute("aria-expanded")).toBe(String(status === "failed"));
+      if (status !== "failed") await userEvent.click(line);
+      const heading = "packages/ssh/src/tunnel.ts+48−12";
+      if (status === "done") expect(article().textContent).not.toContain(heading);
+      else expect(article().textContent).toContain(heading);
+      expect(
+        screen.getByRole("button", { name: "Show packages/ssh/src/tunnel.ts in Changes" }),
+      ).toBeTruthy();
+      unmount();
+    }
+  });
+
+  test("a small edit starts open with its lines, and a long one opens to them", async () => {
+    const edit = (added: number) =>
+      toolItem(1, {
+        kind: "edit",
+        changes: [
+          { change: "modified", path: "src/a.ts", binary: false, hunks: [lines(added, 1)] },
+        ],
+      }) as FileCall;
+    const small = render(<FileActivity calls={[edit(3)]} full={false} />);
+    expect(small.container.querySelector("[data-lines]")).not.toBeNull();
+    small.unmount();
+    const quiet = render(<FileActivity calls={[edit(3)]} full={false} quiet />);
+    expect(quiet.container.querySelector("[data-lines]")).toBeNull();
+    quiet.unmount();
+    const long = render(<FileActivity calls={[edit(30)]} full={false} />);
+    expect(long.container.querySelector("[data-lines]")).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: /^Edit/ }));
+    expect(long.container.querySelector("[data-lines]")).not.toBeNull();
+  });
+
+  test("an activity that edits one file twice offers Show in Changes once for it", () => {
+    const edit = (id: number) =>
+      toolItem(id, { kind: "edit", changes: [changes[0]!] }, "done") as FileCall;
+    render(<FileActivity calls={[edit(1), edit(2)]} full />);
+    expect(
+      screen.getAllByRole("button", { name: "Show packages/ssh/src/tunnel.ts in Changes" }),
+    ).toHaveLength(1);
+  });
+
+  test("a changed file inside the session's folder shows its path from there, and its full path on hover", () => {
+    const list: FileChange[] = [
+      {
+        change: "modified",
+        path: "/work/notes/src/notes.js",
+        binary: false,
+        hunks: [lines(1, 0)],
+      },
+      {
+        change: "renamed",
+        oldPath: "/work/notes/a.md",
+        path: "/work/notes/docs/a.md",
+        binary: false,
+        hunks: [lines(1, 1)],
+      },
+      { change: "modified", path: "/work/notes-old/x.js", binary: false, hunks: [lines(1, 0)] },
+      { change: "modified", path: "/etc/hosts", binary: false, hunks: [lines(1, 0)] },
+    ];
+    render(
+      <SessionFolderProvider value="/work/notes">
+        <EditCards
+          full
+          edits={[toolItem(1, { kind: "edit", changes: list }, "done") as EditCall]}
+        />
+      </SessionFolderProvider>,
+    );
+    expect(paths()).toEqual([
+      "src/notes.js",
+      "a.md → docs/a.md",
+      "/work/notes-old/x.js",
+      "/etc/hosts",
+    ]);
+    expect(file(/^src\/notes\.js/).getAttribute("title")).toBe("/work/notes/src/notes.js");
+    expect(pathInside("/work/notes/src/a.ts", "/work/notes/")).toBe("src/a.ts");
+    expect(pathInside("/work/notes2/a.ts", "/work/notes")).toBe("/work/notes2/a.ts");
+    expect(pathInside("C:\\work\\notes\\a.ts", "C:\\work\\notes")).toBe("a.ts");
+    expect(pathInside("relative/a.ts", null)).toBe("relative/a.ts");
+  });
+
+  test("two edits of the same files show one row per file, with four visible", () => {
+    const edit = toolItem(3, {
+      kind: "edit",
+      changes: Array.from({ length: 5 }, (_, i) => ({
+        path: "src/" + i + ".ts",
+        change: "modified",
+        binary: false,
+        hunks: [{ oldStart: 1, newStart: 1, lines: [{ kind: "added", text: "new line" }] }],
+      })),
+    }) as EditCall;
+    render(<EditCards full edits={[edit, edit]} />);
+    expect(screen.getByText("5 files changed")).toBeTruthy();
+    expect(screen.getByText("+10")).toBeTruthy();
+    expect(screen.queryByText("src/4.ts")).toBeNull();
+    fireEvent.click(screen.getByText("Show 1 more file"));
+    expect(screen.queryByText("new line")).toBeNull();
+    fireEvent.click(screen.getByText("src/4.ts"));
+    expect(screen.getByText("Edit 2 of 2")).toBeTruthy();
+  });
+});
+
+describe("the reader", () => {
+  const edit = toolItem(3, {
+    kind: "edit",
+    changes: [
+      {
+        path: "src/a.ts",
+        change: "modified",
+        binary: false,
+        hunks: [{ oldStart: 1, newStart: 1, lines: [{ kind: "added", text: "new line" }] }],
+      },
+    ],
+  }) as EditCall;
+  const read = toolItem(2, { kind: "read", path: "a.ts", lines: null });
+
+  test("groups reads, gathers completed edits after the answer, and hides work in Minimal", () => {
+    const items = [userItem(1), read, { ...read, id: "other" }, edit, agentItem(4)];
+    expect(readerRows(items, "Balanced", true).map((r) => r.kind)).toEqual([
+      "entry",
+      "files",
+      "files",
+      "entry",
+    ]);
+    expect(readerRows(items, "Balanced", false).at(-1)).toMatchObject({
+      kind: "changes",
+      edits: [edit],
+    });
+    expect(readerRows(items, "Minimal", false).map((r) => r.kind)).toEqual(["entry", "entry"]);
+    expect(readerRows([{ ...edit, status: "failed" }], "Full", false)).toHaveLength(1);
+  });
+
+  test("a divider marks only a change of turn settings, named from the agent's model list", () => {
+    const turn = { model: "opus", effort: "low" };
+    const names = turnNames({
+      status: "listed",
+      models: [
+        {
+          id: "haiku",
+          name: "Haiku 5.5",
+          description: null,
+          isDefault: false,
+          defaultLevel: "medium",
+          levels: [
+            { id: "low", name: "Low" },
+            { id: "medium", name: "Medium" },
+          ],
+        },
+      ],
+    });
+    const rows = readerRows(
+      [
+        userItem(1, "a", { turn }),
+        userItem(2, "b", { turn }),
+        userItem(3, "c", { turn: { model: "haiku", effort: null } }),
+        userItem(4, "d", { turn: { model: "unlisted", effort: "max" } }),
+      ],
+      "Balanced",
+      false,
+      names,
+    );
+    expect(rows.map((r) => r.kind === "entry" && r.divider)).toEqual([
+      undefined,
+      undefined,
+      "Haiku 5.5 · Medium",
+      "unlisted · Max",
+    ]);
+  });
+
+  test("copy keeps the original message text outside a session", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    const original = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      render(<TimelineEntry item={agentItem(1, "**Hello**")} now={T0} closing />);
+      expect(screen.queryByText("Claude Code")).toBeNull();
+      fireEvent.click(screen.getByRole("button"));
+      await screen.findByRole("button", { name: "Copied" });
+      expect(writeText).toHaveBeenCalledWith("**Hello**");
+    } finally {
+      if (original) Object.defineProperty(navigator, "clipboard", original);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  test("the display preference persists for its session", async () => {
+    function Controls() {
+      return (
+        <Menu trigger={<button type="button">Menu</button>}>
+          <ReaderItems {...useReader("reader-spec")} />
+        </Menu>
+      );
+    }
+    const choice = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Menu" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "What to show" }));
+      return screen.findByRole("menuitemradio", { name: "Full" });
+    };
+    const view = render(<Controls />);
+    const full = await choice();
+    expect(full.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(full);
+    view.unmount();
+    render(<Controls />);
+    expect((await choice()).getAttribute("aria-checked")).toBe("true");
+  });
+
+  test("recognizes only direct checks and shows their exit result", () => {
+    expect(checkName("pnpm exec vp test")).toBe("Test");
+    expect(checkName("pnpm lint")).toBe("Lint");
+    expect(checkName("test -f example")).toBeUndefined();
+    expect(checkName("pnpm test || true")).toBeUndefined();
+    render(
+      <TimelineEntry
+        item={toolItem(1, {
+          kind: "command",
+          command: "pnpm test",
+          exitCode: 0,
+          output: "success",
+        })}
+        now={T0}
+      />,
+    );
+    expect(screen.getByText("Passed")).toBeTruthy();
+  });
+});
+
+test("the request that waits has a row of its own at its place, also when its item is not held", () => {
+  const items = [2, 4, 6].map((seq): TimelineItem => ({
+    id: `n${seq}`,
+    kind: "notice",
+    text: "",
+    seq,
+    rev: seq,
+    time: T0,
+  }));
+  const rows = readerRows(items, "Balanced", true);
+  const places = (seq?: number) =>
+    withRequest(rows, seq).map((row) =>
+      row.kind === "request" ? `card ${row.item?.id ?? "alone"}` : row.kind,
+    );
+  expect(places()).toEqual(["entry", "entry", "entry"]);
+  expect(places(4)).toEqual(["entry", "card n4", "entry"]);
+  expect(places(1)).toEqual(["card alone", "entry", "entry", "entry"]);
+  expect(places(5)).toEqual(["entry", "entry", "card alone", "entry"]);
+  expect(places(9)).toEqual(["entry", "entry", "entry", "card alone"]);
+});
+
+describe("a request line", () => {
+  const details = <T extends { id: string }>({ id: _id, ...rest }: T) => rest;
+  const approval = details(approvalRequest());
+  const question = details(questionRequest());
+  function line(record: RequestRecord) {
+    const item: RequestItem = {
+      id: "r1",
+      seq: 1,
+      rev: 1,
+      time: T0,
+      kind: "request",
+      request: "r1",
+      ...record,
+    };
+    const result = render(<RequestLine item={item} />);
+    const found = result.container.querySelector("article")!;
+    return { ...result, article: found, mark: found.querySelector("[data-mark]")! };
+  }
+
+  test("one that waits its turn says so and is not a button, and an ended one says how it ended", () => {
+    const { article: open, unmount } = line({ details: approval, outcome: "open" });
+    expect(open.textContent).toBe("Run this command?Waiting for you");
+    expect(open.querySelector("button")).toBeNull();
+    unmount();
+    for (const [allows, mark, words] of [
+      [true, "answered", "You allowed a command once"],
+      [false, "refused", "You denied a command"],
+    ] as const) {
+      const label = allows ? "Approve once" : "Deny";
+      const ended = line({ details: approval, outcome: "answered", choice: { label, allows } });
+      expect(ended.mark.getAttribute("data-mark")).toBe(mark);
+      expect(ended.article.textContent).toBe(words);
+      ended.unmount();
+    }
+  });
+
+  test("an answered or dismissed question opens to show each question and its answer; the other request lines do not", async () => {
+    const user = userEvent.setup();
+    const { unmount } = line({
+      details: question,
+      outcome: "answered",
+      answers: [
+        { chosen: ["Loop"], written: null },
+        { chosen: ["Tests", "Lint"], written: "and types" },
+      ],
+    });
+    const button = screen.getByRole("button", { name: "You answered 2 questions" });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    await user.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    const shown = document.getElementById(button.getAttribute("aria-controls")!)!;
+    expect([...shown.querySelectorAll("dt")].map((term) => term.textContent)).toEqual([
+      "Which part first?",
+      "Which checks?",
+    ]);
+    expect([...shown.querySelectorAll("dd")].map((answer) => answer.textContent)).toEqual([
+      "Loop",
+      "Tests, Lint, and types",
+    ]);
+    unmount();
+    const dismissed = line({ details: question, outcome: "dismissed" });
+    await user.click(screen.getByRole("button", { name: "You dismissed 2 questions" }));
+    expect(screen.getAllByText("No answer")).toHaveLength(2);
+    dismissed.unmount();
+    for (const record of [
+      { details: question, outcome: "open" },
+      { details: question, outcome: "cancelled" },
+      { details: approval, outcome: "answered", choice: { label: "Deny", allows: false } },
+    ] as RequestRecord[]) {
+      const { article: other, unmount: done } = line(record);
+      expect(other.querySelector("button")).toBeNull();
+      done();
+    }
+  });
+});
+
+describe("thinking", () => {
+  function thinking(fields: Partial<Thinking> = {}): Thinking {
+    return {
+      id: "t1",
+      kind: "thinking",
+      seq: 1,
+      rev: 1,
+      time: T0,
+      text: "First I read **the loop**",
+      streaming: false,
+      ...fields,
+    };
+  }
+
+  test('says "Thinking" while it streams, opens to its Markdown as it grows, and says "Reasoning summary" after', async () => {
+    const user = userEvent.setup();
+    const { rerender } = draw(thinking({ streaming: true }));
+    const button = screen.getByRole("button", { name: "Thinking" });
+    expect(button.textContent).toBe("Thinking");
+    expect(button.querySelector("svg.lucide-chevron-right")).toBeNull();
+    expect(button.querySelector('[data-status="running"]')).not.toBeNull();
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(document.querySelector("[data-thinking]")).toBeNull();
+    await user.click(button);
+    expect(button.getAttribute("aria-expanded")).toBe("true");
+    expect(document.querySelector("[data-thinking] strong")?.textContent).toBe("the loop");
+    rerender(
+      <TimelineEntry
+        item={thinking({
+          rev: 2,
+          streaming: true,
+          text: "First I read **the loop**, then the tests",
+        })}
+        header={false}
+        now={T0}
+      />,
+    );
+    expect(document.querySelector("[data-thinking]")!.textContent).toContain("then the tests");
+    await user.click(screen.getByRole("button", { name: "Thinking" }));
+    expect(document.querySelector("[data-thinking]")).toBeNull();
+    rerender(<TimelineEntry item={thinking({ rev: 3 })} header={false} now={T0} />);
+    const done = screen.getByRole("button", { name: "Reasoning summary" });
+    expect(done.textContent).toBe("Reasoning summary");
+    expect(done.querySelector('[data-status="running"]')).toBeNull();
+  });
+
+  test("finished thinking with no text is not a button, and says only that the agent thought", () => {
+    draw(thinking({ text: "" }));
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(article().querySelector("svg.lucide-chevron-right")).toBeNull();
+    expect(article().querySelector(".sr-only")!.textContent).toBe("Thought");
+    expect(article().textContent).not.toContain("summary");
+  });
+});
+
+describe("items from the server", () => {
+  const items = itemExamples.map((item) => timelineItem(timelineItemSchema.parse(item)));
+  const newer = "This item needs a newer version of the app.";
+
+  test("an item this app cannot show says it needs a newer app, while a request item shows as a request line and a declined tool as declined", () => {
+    const unknown = draw({ id: "x1", kind: "unknown", seq: 4, rev: 4, time: T0 });
+    expect(document.querySelector('[data-seq="4"]')!.textContent).toBe(newer);
+    expect(screen.queryByRole("button")).toBeNull();
+    unknown.unmount();
+    const { unmount } = draw(
+      items.find((item) => item.kind === "request" && item.outcome === "open")!,
+    );
+    expect(screen.queryByText(newer)).toBeNull();
+    expect(screen.getByText("Waiting for you")).toBeTruthy();
+    unmount();
+    draw(items.find((item) => item.kind === "tool" && item.status === "declined")!);
+    expect(screen.queryByText(newer)).toBeNull();
+    expect(document.querySelector('[data-status="declined"]')).not.toBeNull();
+  });
+
+  test("a notice draws Markdown without an author", () => {
+    draw(items.find((item) => item.kind === "notice")!);
+    const note = screen.getByRole("note", { name: "Session notice" });
+    expect(note.querySelector("strong")?.textContent).toBe("2 warnings");
+    expect(screen.queryByRole("article")).toBeNull();
+  });
+
+  test("a full notice reveals hidden characters in prose, links and code", () => {
+    const prefix = "Here\u202e [link\u200b](https://example.org) `x\u2060`\n\n```\n\ufeff";
+    const text = prefix.padEnd(3996, "x") + "\n```";
+    draw({ kind: "notice", id: "n", seq: 1, rev: 1, time: T0, text });
+    const note = screen.getByRole("note", { name: "Session notice" });
+    expect(note.querySelectorAll("[data-hidden-character]")).toHaveLength(4);
+    expect(within(note).getByRole("link").getAttribute("rel")).toBe("noopener noreferrer");
+    expect(note.querySelector("pre")?.textContent).toBe(text.slice(prefix.length - 1, -4));
+  });
+
+  test('output whose start the server dropped begins with "Earlier output not shown", once', async () => {
+    const user = userEvent.setup();
+    const long = Array.from({ length: 2100 }, (_, index) => `line ${index}`).join("\n");
+    for (const output of ["the end", long]) {
+      const { unmount } = draw(
+        toolItem(1, {
+          kind: "command",
+          command: "make",
+          output,
+          outputTruncated: true,
+          exitCode: 0,
+        }),
+      );
+      await user.click(screen.getByRole("button"));
+      const shown = screen.getByRole("region", { name: "Details" });
+      expect(within(shown).getAllByText("Earlier output not shown")).toHaveLength(1);
+      unmount();
+    }
+  });
+
+  test("a diff's closing note counts the lines the server dropped", async () => {
+    const user = userEvent.setup();
+    const short = { ...addedFile("a.txt", ["one", "two"]), linesOmitted: 1240 };
+    render(
+      <EditCards full edits={[toolItem(1, { kind: "edit", changes: [short] }) as EditCall]} />,
+    );
+    expect(screen.getByText("Partial")).toBeTruthy();
+    await user.click(screen.getByRole("button", { name: /^a.txt/ }));
+    expect(screen.getByText("1,240 lines not shown")).toBeTruthy();
+  });
+
+  test("an edit with dropped changes says so on its line and its card", async () => {
+    const note = "3 more changes not shown";
+    const edit = toolItem(1, {
+      kind: "edit",
+      changes: [addedFile("a.txt", ["one"])],
+      changesOmitted: 3,
+    }) as EditCall;
+    const { unmount } = render(<EditCards full edits={[edit]} />);
+    const group = screen.getByRole("button", { name: /^1 file changed/ });
+    const panel = document.getElementById(group.getAttribute("aria-controls")!)!;
+    expect(panel.lastElementChild!.textContent).toBe(note);
+    unmount();
+    draw(edit);
+    await userEvent.click(screen.getByRole("button"));
+    expect(screen.getByText(note)).toBeTruthy();
+  });
+});
+
+describe("an agent switch line", () => {
+  const item: AgentSwitch = {
+    id: "x",
+    seq: 1,
+    rev: 1,
+    time: 1,
+    kind: "agent-switch",
+    from: { id: "before", name: "First" },
+    to: { id: "after", name: "Second" },
+    handover: "  **hello**\r\n<a>🐋</a>\n\u200b ",
+    leftOut: 0,
+  };
+
+  test("two switches keep their own names and records, including exact markup, and return focus to the line", async () => {
+    const user = userEvent.setup();
+    const copy = vi
+      .spyOn(navigator.clipboard, "writeText")
+      .mockRejectedValueOnce(Error())
+      .mockResolvedValue(undefined);
+    const next = {
+      ...item,
+      id: "y",
+      seq: 2,
+      rev: 2,
+      from: { ...item.to, name: "Renamed" },
+      to: item.from,
+      leftOut: 3,
+      handover: "🐋".repeat(60000),
+    };
+    render(
+      <>
+        {[item, next].map((row) => (
+          <TimelineEntry key={row.id} now={3} header={false} item={row} />
+        ))}
+      </>,
+    );
+    const line = screen.getByRole("button", { name: "Show handover for Second" });
+    const other = screen.getByRole("button", { name: "Show handover for First" });
+    expect(line.textContent).toBe("Switched from First to Second");
+    expect(other.textContent).toBe(
+      "Switched from Renamed to First, 3 earlier entries left out of the handover",
+    );
+    await user.click(line);
+    const dialog = await screen.findByRole("dialog", { name: "Handover for Second" });
+    const content = within(dialog).getByRole("region", { name: "Handover text" });
+    expect(content.querySelector("strong,a")).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    const button = within(dialog).getByRole("button", { name: "Copy" });
+    await user.click(button);
+    expect(await within(dialog).findByRole("alert")).toBeTruthy();
+    expect(content.textContent).toBe(item.handover);
+    await user.click(button);
+    expect(copy).toHaveBeenLastCalledWith(item.handover);
+    await user.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(document.activeElement).toBe(line));
+    await user.click(other);
+    const record = (await screen.findByRole("region", { name: "Handover text" })).querySelector(
+      "pre",
+    )!;
+    expect(record.childNodes).toHaveLength(1);
+    expect(record.firstChild?.nodeValue).toBe(next.handover);
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    expect(copy).toHaveBeenLastCalledWith(next.handover);
+    await user.keyboard("{Escape}");
+    await waitFor(() => expect(document.activeElement).toBe(other));
+  });
+
+  test("distinguishes stored names that match after clipping", () => {
+    const name = "x".repeat(80);
+    const row = {
+      ...item,
+      from: { id: "one", name: name + "1" },
+      to: { id: "two", name: name + "2" },
+    };
+    render(<TimelineEntry item={row} now={3} header={false} />);
+    expect(
+      screen.getByRole("button", { name: "Show handover for " + name + "… (two)" }).textContent,
+    ).toBe("Switched from " + name + "… (one) to " + name + "… (two)");
+  });
+});
+
+describe("a subagent line", () => {
+  const run: SubagentItem = {
+    id: "opaque/id",
+    kind: "subagent",
+    seq: 1,
+    rev: 1,
+    time: T0,
+    name: "Reviewer",
+    description: "Read the changes",
+    status: "running",
+    progress: null,
+    result: null,
+    resultCut: false,
+    duration: null,
+    depth: null,
+  };
+
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: ["requestAnimationFrame", "cancelAnimationFrame", "Date"],
+      now: T0,
+    });
+  });
+  afterEach(() => {
+    restoreRealTimers();
+  });
+
+  const frame = () => act(() => vi.advanceTimersToNextFrame());
+
+  function sourceFor(items = [run], supported = true) {
+    const agent = agentWith("other", { subagents: !supported, stopSubagent: supported });
+    return createAgentSource({
+      sessions: [session("s", { agent: agent.id }), session("t", { agent: agent.id })],
+      agents: [agent],
+      timelines: { s: items, t: [run] },
+    });
+  }
+
+  function view(source: AgentSource, index = 0) {
+    return (
+      <SourceProvider source={source}>
+        <Timeline session={source.getState()!.sessions[index]!} />
+      </SourceProvider>
+    );
+  }
+
+  async function show(source = sourceFor()) {
+    const stop = vi.spyOn(source, "stopSubagent");
+    const parent = vi.spyOn(source, "stop");
+    const subscribe = source.subscribeTimeline;
+    let listener: TimelineListener;
+    source.subscribeTimeline = (id, next) => {
+      listener = next;
+      return subscribe(id, next);
+    };
+    const user = userEvent.setup();
+    const result = render(view(source));
+    await act(async () => listAgents(source));
+    return {
+      source,
+      stop,
+      parent,
+      user,
+      ...result,
+      push: listener!.item,
+    };
+  }
+
+  const stopButton = () => screen.getByRole("button", { name: "Stop Reviewer" });
+  const disclosure = () => screen.getByRole("button", { name: /Reviewer .*Running/ });
+
+  test("the collapsed line reveals the supplied fields and opens a bounded report with safe links", async () => {
+    const user = userEvent.setup();
+    const max = Number.MAX_SAFE_INTEGER;
+    const fill = (n: number) => "🐋".repeat(n - 1) + "\u202e";
+    const report =
+      "**Check** [safe](https://example.org) [bad](javascript:alert) [file](file:///tmp/report)\n\n";
+    const item = timelineItem(
+      timelineItemSchema.parse({
+        ...run,
+        status: "failed",
+        name: fill(100),
+        description: fill(1000),
+        depth: 16,
+        progress: { toolUses: max, tokens: max, lastTool: fill(200), summary: fill(400) },
+        result: report + fill(16000 - report.length),
+        resultCut: true,
+        duration: max,
+        error: "**" + fill(996) + "**",
+      }),
+    );
+    render(<TimelineEntry item={item} header={false} now={T0} />);
+    const line = screen.getByRole("button");
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    for (const text of [
+      fill(100),
+      fill(1000),
+      fill(200),
+      fill(400),
+      "Failed",
+      "2501999792h 59m",
+      "9,007,199,254,740,991 tools · 9,007,199,254,740,991 tokens",
+    ])
+      expect(line.textContent).toContain(text);
+    expect(line.querySelectorAll('[data-hidden-character="U+202E"]')).toHaveLength(4);
+    expect(screen.queryByText("Check")).toBeNull();
+    await user.click(line);
+    const details = document.getElementById(line.getAttribute("aria-controls")!)!;
+    expect(details.textContent).toContain(fill(16000 - report.length));
+    expect(details.textContent).toContain("**" + fill(996) + "**");
+    expect(details.textContent).toContain("Depth 16");
+    expect(details.querySelectorAll("strong")).toHaveLength(1);
+    expect(details.querySelector("strong")?.textContent).toBe("Check");
+    expect(details.querySelectorAll('[data-hidden-character="U+202E"]')).toHaveLength(2);
+    expect(screen.getByText("Report cut short")).toBeTruthy();
+    expect(screen.getAllByRole("link")).toHaveLength(1);
+    expect(screen.getByRole("link", { name: "safe" }).getAttribute("rel")).toBe(
+      "noopener noreferrer",
+    );
+    expect(screen.getAllByRole("article")).toHaveLength(1);
+    await user.click(line);
+    expect(screen.queryByText("Report cut short")).toBeNull();
+  });
+
+  test("zero, empty and absent fields survive expansion and a late result without adding a message", async () => {
+    const initial = { ...run, name: null, description: "" };
+    const { user, source, stop } = await show(sourceFor([initial]));
+    const line = screen.getByRole("button", { name: /^Subagent Running/ });
+    expect(screen.getByRole("button", { name: "Stop Subagent" })).toBeTruthy();
+    await user.click(line);
+    const article = screen.getByRole("article");
+    expect(article.textContent?.replaceAll(" ", "")).toMatch(/^SubagentRunning[\d.]+sStop$/);
+    source.write("s", {
+      ...initial,
+      status: "done",
+      depth: 1,
+      duration: 0,
+      progress: { tokens: 0, toolUses: 0, lastTool: null, summary: null },
+    });
+    await frame();
+    expect(line.textContent).toContain("Done0.0s 0 tools · 0 tokens");
+    expect(line.querySelector('[data-status="done"]')).toBeTruthy();
+    expect(screen.getByText("Depth 1")).toBeTruthy();
+    expect(article.querySelector("a")).toBeNull();
+    source.write("s", {
+      ...initial,
+      status: "done",
+      result: "**Read** the file",
+      resultCut: false,
+    });
+    source.write("s", { id: "note", time: T0, kind: "notice", text: "3 subagents omitted" });
+    await frame();
+    expect(article.querySelector("strong")?.textContent).toBe("Read");
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    expect(screen.getByRole("note").textContent).toBe("3 subagents omitted");
+    expect(screen.getAllByRole("article")).toEqual([article]);
+    expect(screen.queryByText("Report cut short")).toBeNull();
+    expect(stop).not.toHaveBeenCalled();
+  });
+
+  test("Tab, Enter and Space reach separate buttons and a successful Stop stays busy until the ending revision", async () => {
+    const { user, source, stop, parent } = await show();
+    const response = deferred<Outcome<void>>();
+    stop.mockReturnValue(response.promise);
+    const line = disclosure();
+    const button = stopButton();
+    screen.getByRole("region", { name: "Conversation" }).focus();
+    await user.tab();
+    expect(document.activeElement).toBe(line);
+    await user.keyboard("{Enter}");
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    await user.keyboard(" ");
+    expect(line.getAttribute("aria-expanded")).toBe("false");
+    await user.tab();
+    expect(document.activeElement).toBe(button);
+    await user.keyboard(" ");
+    expect(button.textContent).toBe("Stopping…");
+    expect(button.getAttribute("aria-busy")).toBe("true");
+    expect(button.getAttribute("aria-disabled")).toBe("true");
+    await user.keyboard("{Enter}");
+    fireEvent.click(button);
+    await act(async () => response.resolve(ok(undefined)));
+    source.write("s", {
+      ...run,
+      progress: { tokens: 1240, toolUses: 3, lastTool: "Read", summary: "Reviewing" },
+    });
+    await frame();
+    expect(line.textContent).toContain("3 tools · 1,240 tokens · Read · Reviewing");
+    expect(document.activeElement).toBe(button);
+    expect(button.textContent).toBe("Stopping…");
+    expect(stop.mock.calls).toEqual([["s", run.id]]);
+    expect(parent).not.toHaveBeenCalled();
+    source.write("s", { ...run, status: "stopped" });
+    await frame();
+    expect(document.activeElement).toBe(line);
+    expect(screen.getByText("Stopped")).toBeTruthy();
+    expect(screen.queryByText("Stopping…")).toBeNull();
+  });
+
+  test("only a person retries a failed Stop, even on progress, and a sibling runs independently", async () => {
+    const second = { ...run, id: "second", seq: 2, rev: 2 };
+    const { user, source, stop } = await show(sourceFor([run, second]));
+    const [one, two] = screen.getAllByRole("article");
+    const button = within(one!).getByRole("button", { name: "Stop Reviewer" });
+    stop.mockResolvedValueOnce(failed("Lost\u200b reply"));
+    button.focus();
+    await user.keyboard("{Enter}");
+    expect(within(one!).getByRole("alert").querySelector("[data-hidden-character]")).toBeTruthy();
+    expect(within(two!).queryByRole("alert")).toBeNull();
+    source.write("s", { ...run, description: "More" });
+    await frame();
+    expect(screen.getByRole("alert").textContent).toBe("Lost\u200b reply");
+    expect(stop).toHaveBeenCalledOnce();
+    await user.click(within(two!).getByRole("button", { name: "Stop Reviewer" }));
+    await frame();
+    expect(within(two!).getByText("Stopped")).toBeTruthy();
+    await user.click(button);
+    expect(screen.queryByRole("alert")).toBeNull();
+    await frame();
+    expect(stop.mock.calls).toEqual([
+      ["s", run.id],
+      ["s", "second"],
+      ["s", run.id],
+    ]);
+    expect(screen.getAllByText("Stopped")).toHaveLength(2);
+  });
+
+  test("runs remain readable without an agent or Stop capability", async () => {
+    const { source, user } = await show(sourceFor([run], false));
+    await user.click(disclosure());
+    expect(screen.queryByText("Stop")).toBeNull();
+    source.listAgents.mockResolvedValue(ok([]));
+    await act(async () => listAgents(source));
+    expect(disclosure().getAttribute("aria-expanded")).toBe("true");
+    expect(screen.queryByText("Stop")).toBeNull();
+  });
+
+  test("a reconnect or a change of session discards the old control, error and late reply", async () => {
+    const { user, source, stop, rerender } = await show();
+    const first = deferred<Outcome<void>>();
+    const second = deferred<Outcome<void>>();
+    stop.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    const button = stopButton();
+    await user.click(button);
+    act(source.reconnect);
+    expect(screen.queryByText("Stop")).toBeNull();
+    await act(async () => listAgents(source));
+    const reconnected = stopButton();
+    expect(reconnected).not.toBe(button);
+    await act(async () => first.resolve(failed("Late failure")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.click(reconnected);
+    await act(async () => rerender(view(source, 1)));
+    expect(stopButton()).not.toBe(reconnected);
+    await act(async () => second.resolve(failed("Late failure")));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(stop).toHaveBeenCalledTimes(2);
+  });
+
+  test("control characters are marked in the name, description, progress and failure", () => {
+    const item: SubagentItem = {
+      ...run,
+      name: "Name\u0001",
+      description: "Description\u0001",
+      progress: { tokens: 0, toolUses: 0, lastTool: "Read\u0001", summary: "Reading\u0001" },
+      status: "failed",
+      error: "Failed\u0001",
+    };
+    render(<TimelineEntry item={item} header={false} now={T0} />);
+    fireEvent.click(screen.getByRole("button"));
+    expect(
+      screen.getByRole("article").querySelectorAll('[data-hidden-character="U+0001"]'),
+    ).toHaveLength(5);
+  });
+
+  describe("Stop against a server", () => {
+    const method = "sessions.stopSubagent";
+    const serverRun = {
+      kind: "subagent",
+      id: "run",
+      seq: 1,
+      rev: 1,
+      time: 1,
+      name: "Reviewer",
+      description: "Read",
+      status: "running",
+      progress: null,
+      result: null,
+      resultCut: false,
+      duration: null,
+      depth: null,
+    } as const;
+    const listing = (connection: number, stopSubagent = true) =>
+      result(
+        { agents: [{ ...agent("fake", "Fake"), capabilities: { steer: false, stopSubagent } }] },
+        connection,
+      );
+    const page = { epoch: "e", seq: 1, reset: false, older: false, items: [] };
+    const stop = () => stopButton();
+    const paint = () => act(() => vi.advanceTimersToNextFrame());
+
+    function Conversation() {
+      const source = useSource();
+      const session = useSourceState()!.sessions[0]!;
+      useListAgentsWhenShown(source, session.id);
+      return <Timeline session={session} />;
+    }
+
+    const clean: Array<() => void> = [];
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      for (const finish of clean.splice(0)) finish();
+    });
+
+    async function desktop() {
+      const machines = fakeMachines([localSummary()]);
+      const fake = fakeServer(connectedState(1));
+      machines.part.server = () => fake.server;
+      const store = createMachinesStore(machines.part);
+      const merged = mergedSource(store);
+      const end = store.start();
+      await vi.advanceTimersByTimeAsync(0);
+      await act(async () =>
+        fake.subscribed(1, {
+          epoch: "d",
+          seq: 1,
+          reset: true,
+          entities: [machine("local", 1), sessionEntity("s", 1)],
+        }),
+      );
+      await paint();
+      const source = merged.forMachine("local");
+      const view = render(
+        <SourceProvider source={source}>
+          <Conversation />
+        </SourceProvider>,
+      );
+      clean.push(view.unmount, merged.close, end);
+      await act(async () => {
+        fake.replyTo("agents.list", listing(1));
+        fake.replyTo("timeline.subscribe", result({ ...page, reset: true, items: [serverRun] }));
+      });
+      expect(stop()).toBeTruthy();
+      function reconnect() {
+        fake.setState(connectedState(2));
+        fake.subscribed(2, { epoch: "d", seq: 1, reset: false, entities: [] });
+      }
+      return { fake, source, reconnect };
+    }
+
+    test("Stop ignores old capabilities when the new listing withdraws Stop", async () => {
+      const { fake, reconnect } = await desktop();
+      await act(async () => {
+        reconnect();
+        fake.replyTo("timeline.subscribe", result(page, 2));
+        fake.replyTo("agents.list", listing(2, false));
+      });
+      await paint();
+      await act(async () => screen.queryByRole("button", { name: "Stop Reviewer" })?.click());
+      expect(fake.waiting()).not.toContain(method);
+      expect(screen.queryByText("Stop")).toBeNull();
+      await act(async () => fake.replyTo("agents.list", listing(2)));
+      fireEvent.click(stop());
+      expect(fake.waiting()).toContain(method);
+    });
+  });
+});
+
+describe("the timeline in the app", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({
+      toFake: [
+        "Date",
+        "setTimeout",
+        "clearTimeout",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+      ],
+      now: T0,
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.includes("reduced-motion"),
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    }));
+  });
+  afterEach(() => {
+    restoreRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  const minute = 60_000;
+
+  const userDraft = (id: string, text = id, time = T0 - 10 * minute): ItemDraft => ({
+    id,
+    kind: "user",
+    text,
+    time,
+  });
+
+  function agentDraft(
+    id: string,
+    text: string,
+    fields: Partial<{
+      author: string;
+      model: string | null;
+      streaming: boolean;
+      time: number;
+    }> = {},
+  ): ItemDraft {
+    return {
+      id,
+      kind: "agent",
+      author: "Claude Code",
+      model: "Opus (High)",
+      text,
+      streaming: false,
+      time: T0 - 9 * minute,
+      ...fields,
+    };
+  }
+
+  function setUp({
+    items = [],
+    sessions = [session("a")],
+    scripts = [],
+  }: {
+    items?: ItemDraft[];
+    sessions?: Session[];
+    scripts?: Script[];
+  } = {}) {
+    const source = createMockSource({
+      projects: [],
+      sessions,
+      timelines: { [sessions[0]!.id]: items },
+      scripts,
+    });
+    setWindowSize(1440, 900, false);
+    resetOverlays();
+    resetHistory();
+    initAppearance();
+    initLayout();
+    const commits = vi.fn();
+    const result = render(
+      <Profiler id="app" onRender={commits}>
+        <DictationProvider source={createMockDictationSource({ ticker: () => () => {} })}>
+          <App desktop={{}} source={source} git={createMockGitSource({ repositories: {} })} />
+        </DictationProvider>
+      </Profiler>,
+    );
+    return { source, commits, ...result };
+  }
+
+  async function open(id = "a") {
+    await act(async () => {
+      showView({ kind: "session", id });
+      await Promise.resolve();
+    });
+    return screen.getByRole("region", { name: "Conversation" });
+  }
+
+  const nextFrame = () => act(() => vi.advanceTimersByTimeAsync(16));
+
+  /** Gives the conversation scroll sizes, since jsdom has no layout. */
+  function fakeScroll(region: HTMLElement, sizes: { scrollHeight: number; clientHeight: number }) {
+    let top = 0;
+    Object.defineProperties(region, {
+      scrollHeight: { configurable: true, get: () => sizes.scrollHeight },
+      clientHeight: { configurable: true, get: () => sizes.clientHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => {
+          top = Math.max(0, Math.min(value, sizes.scrollHeight - sizes.clientHeight));
+        },
+      },
+    });
+  }
+
+  const articles = (region: HTMLElement) => within(region).queryAllByRole("article");
+  const messageText = (article: HTMLElement) =>
+    article.querySelector("[data-quote-body]")!.textContent;
+  const times = (region: HTMLElement) =>
+    [...region.querySelectorAll("time")].map((element) => element.textContent);
+
+  describe("the conversation", () => {
+    test("is a region named Conversation that is a tab stop, with an article per item, messages in Markdown, a mark for a change of model, and each turn end outcome", async () => {
+      const { source } = setUp({
+        items: [
+          userDraft("u1", "Some **bold** words\nand a second line"),
+          agentDraft("a1", "Hi there"),
+          agentDraft("a2", "Same model"),
+          agentDraft("a3", "Other model", { model: "Sonnet" }),
+          agentDraft("a4", "No model", { model: null }),
+          { id: "t1", kind: "turn-end", outcome: "stopped", time: T0 - 8 * minute },
+          { id: "t2", kind: "turn-end", outcome: "interrupted", time: T0 - 8 * minute },
+          {
+            id: "t3",
+            kind: "turn-end",
+            outcome: "failed",
+            error: "Out of memory",
+            time: T0 - 8 * minute,
+          },
+        ],
+      });
+      const region = await open();
+      expect(region.tabIndex).toBe(0);
+      expect(articles(region).map((item) => item.getAttribute("aria-label"))).toEqual([
+        "You",
+        "Claude Code",
+        "Claude Code",
+        "Claude Code",
+        "Claude Code",
+        "Stopped",
+        "Interrupted",
+        "Failed",
+      ]);
+      const message = within(region).getByRole("article", { name: "You" });
+      expect(message.querySelector("strong")?.textContent).toBe("bold");
+      expect(message.querySelector("br")).not.toBeNull();
+
+      expect(within(region).queryByText("Opus (High)")).toBeNull();
+      const mark = within(region).getByText("Sonnet");
+      const replies = within(region).getAllByRole("article", { name: "Claude Code" });
+      const follows = (a: Node, b: Node) =>
+        !!(a.compareDocumentPosition(b) & Node.DOCUMENT_POSITION_FOLLOWING);
+      expect(replies.map((reply) => follows(mark, reply))).toEqual([false, false, true, true]);
+
+      expect(within(region).getByRole("article", { name: "Stopped" }).textContent).toBe("Stopped");
+      expect(within(region).getByRole("article", { name: "Interrupted" }).textContent).toBe(
+        "Interrupted",
+      );
+      const failed = within(region).getByRole("article", { name: "Failed" });
+      expect(failed.textContent).toBe("The agent stopped because of an error.DetailsTry again");
+      const send = vi.spyOn(source, "send");
+      await act(async () => {
+        fireEvent.click(within(failed).getByRole("button", { name: "Try again" }));
+      });
+      expect(send).toHaveBeenCalledWith("a", "Continue where you stopped.", "start");
+    });
+
+    test("a message has its time, with the date when it is not from today", async () => {
+      setUp({
+        items: [
+          userDraft("u1", "Today", new Date(2026, 2, 18, 11, 38).getTime()),
+          agentDraft("a1", "Today", { time: new Date(2026, 2, 18, 11, 39).getTime() }),
+          userDraft("u2", "Last week", new Date(2026, 2, 12, 9, 4).getTime()),
+          agentDraft("a2", "Last week", { time: new Date(2026, 2, 12, 9, 5).getTime() }),
+        ],
+      });
+      const region = await open();
+      expect(times(region)).toEqual(["11:38", "11:39", "12 Mar 09:04", "12 Mar 09:05"]);
+      const time = region.querySelectorAll("time")[1]!;
+      expect(time.getAttribute("datetime")).toBe(new Date(2026, 2, 18, 11, 39).toISOString());
+      expect(time.getAttribute("title")).toBe("Wednesday 18 March 2026, 11:39:00");
+    });
+  });
+
+  describe("streaming", () => {
+    const script: Script = {
+      session: "a",
+      steps: [
+        {
+          delay: 100,
+          add: { id: "a1", kind: "agent", author: "Codex", model: null, text: "", streaming: true },
+        },
+        { delay: 50, append: { id: "a1", text: "Streaming " } },
+        { delay: 50, append: { id: "a1", text: "in **bits**" } },
+        { delay: 50, finish: "a1" },
+        { delay: 0, state: "done" },
+      ],
+    };
+
+    test("the time beside Working leaves out what the turn waited", async () => {
+      setUp({
+        items: [userDraft("u1", "Go", Date.now() - 600_000)],
+        sessions: [session("a", { state: "working", workingSince: Date.now() - 65_000 })],
+      });
+      const region = await open();
+      expect(within(region).getByText("Working").textContent).toContain("1m");
+    });
+
+    test("a message from a script grows as versions arrive, with Working below it while the session works", async () => {
+      setUp({
+        items: [userDraft("u1")],
+        sessions: [session("a", { state: "working" })],
+        scripts: [script],
+      });
+      const region = await open();
+      expect(within(region).getByText("Working")).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(166));
+      expect(within(region).getByRole("article", { name: "Codex" }).textContent).toContain(
+        "Streaming",
+      );
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      const message = within(region).getByRole("article", { name: "Codex" });
+      expect(message.querySelector("strong")?.textContent).toBe("bits");
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(within(region).queryByText("Working")).toBeNull();
+    });
+  });
+
+  describe("the live region", () => {
+    test('says nothing for items present on open or for thinking, "<author> replied" once a message stops streaming, and the outcome of a turn end', async () => {
+      const { source } = setUp({
+        items: [
+          userDraft("u1"),
+          agentDraft("a0", "Done earlier"),
+          { id: "t0", kind: "turn-end", outcome: "stopped", time: T0 },
+        ],
+      });
+      const region = await open();
+      const live = region.parentElement!.querySelector('[aria-live="polite"]')!;
+      await nextFrame();
+      expect(live.textContent).toBe("");
+      const thinking = { id: "th", kind: "thinking", text: "Hm", time: T0 } as const;
+      source.write("a", { ...thinking, streaming: true });
+      await nextFrame();
+      source.write("a", { ...thinking, streaming: false });
+      await nextFrame();
+      expect(live.textContent).toBe("");
+      for (const text of ["A", "AB", "ABC"]) {
+        source.write("a", agentDraft("a1", text, { author: "Codex", streaming: true }));
+        await nextFrame();
+      }
+      expect(live.textContent).toBe("");
+      source.write("a", agentDraft("a1", "ABC", { author: "Codex", streaming: false }));
+      await nextFrame();
+      expect(live.textContent).toBe("Codex replied");
+      source.write("a", { id: "t1", kind: "turn-end", outcome: "failed", error: "Boom", time: T0 });
+      await nextFrame();
+      expect(live.textContent).toBe("Codex repliedFailed");
+    });
+  });
+
+  describe("a reload", () => {
+    async function openReloadable(items: ItemDraft[]) {
+      const { source } = setUp({ items });
+      const listeners = new Set<TimelineListener>();
+      const subscribe = source.subscribeTimeline;
+      vi.spyOn(source, "subscribeTimeline").mockImplementation((id, listener) => {
+        listeners.add(listener);
+        const stop = subscribe(id, listener);
+        return () => {
+          listeners.delete(listener);
+          stop();
+        };
+      });
+      const region = await open();
+      const listener = (): TimelineListener => ({
+        item: (item) => listeners.forEach((one) => one.item(item)),
+        reload: (page) => listeners.forEach((one) => one.reload(page)),
+      });
+      return { source, region, listener };
+    }
+
+    test("replaces the items with its page, goes to the end and follows, and says nothing", async () => {
+      const { region, listener } = await openReloadable([
+        userDraft("u1", "Old question"),
+        agentDraft("a1", "Old answer"),
+      ]);
+      const sizes = { scrollHeight: 2000, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      region.scrollTop = 1500;
+      fireEvent.wheel(region, { deltaY: -100 });
+      region.scrollTop = 200;
+      fireEvent.scroll(region);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+
+      act(() =>
+        listener().reload({
+          items: [userItem(10, "New question"), agentItem(11, "New answer")],
+          hasOlder: false,
+        }),
+      );
+      expect(articles(region).map(messageText)).toEqual(["New question", "New answer"]);
+      expect(region.scrollTop).toBe(1500);
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+
+      sizes.scrollHeight = 2400;
+      act(() => listener().item(userItem(12, "Next")));
+      await nextFrame();
+      expect(region.scrollTop).toBe(1900);
+      expect(region.parentElement!.querySelector('[aria-live="polite"]')!.textContent).toBe("");
+    });
+  });
+
+  describe("a visual in the conversation", () => {
+    const visual = { kind: "page", id: "v", page: "v", title: "Chart", size: 6, time: T0 } as const;
+
+    test("keeps what is read in place when it starts above the view and changes its height", async () => {
+      const { source } = setUp({
+        items: [
+          { ...visual, removed: false },
+          agentDraft("a1", "Read this"),
+          agentDraft("a2", "More"),
+        ],
+      });
+      const region = await open();
+      fakeScroll(region, { scrollHeight: 3000, clientHeight: 500 });
+      let height = 800;
+      const rows = [...region.querySelectorAll<HTMLElement>("[data-seq]")];
+      const tops = [() => 0, () => height, () => height + 300];
+      const ends = [() => height, () => height + 300, () => height + 600];
+      for (const [index, row] of rows.entries())
+        for (const element of [row, ...row.querySelectorAll<HTMLElement>("[data-body]")])
+          vi.spyOn(element, "getBoundingClientRect").mockImplementation(
+            () =>
+              new DOMRect(
+                0,
+                tops[index]!() - region.scrollTop,
+                700,
+                ends[index]!() - tops[index]!(),
+              ),
+          );
+      vi.spyOn(
+        region.querySelector<HTMLElement>("[data-rows]")!,
+        "getBoundingClientRect",
+      ).mockImplementation(() => new DOMRect(0, -region.scrollTop, 700, ends[2]!()));
+      region.scrollTop = 2500;
+      fireEvent.scroll(region);
+      fireEvent.wheel(region, { deltaY: -100 });
+      region.scrollTop = 600;
+      fireEvent.scroll(region);
+      const before = rows[1]!.getBoundingClientRect().top;
+      height = 460;
+      source.write("a", agentDraft("a3", "Later"));
+      await nextFrame();
+      expect(rows[1]!.getBoundingClientRect().top).toBe(before);
+    });
+
+    test("scrolling up over it stops following the end", async () => {
+      const { source } = setUp({
+        items: [{ ...visual, removed: false }, agentDraft("a1", "Text")],
+      });
+      const region = await open();
+      const sizes = { scrollHeight: 2000, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      region.scrollTop = 1500;
+      fireEvent.scroll(region);
+      const query = region.querySelector.bind(region);
+      vi.spyOn(region, "querySelector").mockImplementation((selector: string) =>
+        selector === "webview:hover" ? region : query(selector),
+      );
+      region.scrollTop = 900;
+      fireEvent.scroll(region);
+      sizes.scrollHeight = 2400;
+      source.write("a", agentDraft("a2", "Next"));
+      await nextFrame();
+      expect(region.scrollTop).toBe(900);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    });
+  });
+
+  describe("following the end", () => {
+    test("a tool revision stays before its independent notice, and notices respect scrolling", async () => {
+      const tool = {
+        kind: "other",
+        name: "show_message",
+        summary: "Check",
+        input: "scrubbed",
+        output: null,
+      } as const;
+      const { source } = setUp({ items: [toolItem(1, tool, "running")] });
+      const region = await open();
+      expect(within(region).queryByRole("note")).toBeNull();
+      const sizes = { scrollHeight: 1500, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      source.write("a", { kind: "notice", id: "n1", time: T0, text: "First" });
+      await nextFrame();
+      expect(region.scrollTop).toBe(1000);
+      fireEvent.wheel(region, { deltaY: -200 });
+      region.scrollTop = 400;
+      fireEvent.scroll(region);
+      sizes.scrollHeight = 2000;
+      source.write("a", toolItem(1, { ...tool, output: "Finished", outputTruncated: true }));
+      source.write("a", { kind: "notice", id: "n2", time: T0, text: "Second" });
+      await nextFrame();
+      expect(region.scrollTop).toBe(400);
+      openWork(region);
+      expect(
+        [...region.querySelectorAll("[data-seq]")].map((row) => row.getAttribute("data-seq")),
+      ).toEqual(["1", "2", "4"]);
+      expect(
+        within(region)
+          .getAllByRole("note")
+          .map((note) => note.textContent),
+      ).toEqual(["First", "Second"]);
+      const line = within(region).getByRole("button", { name: /show_message.*Check/ });
+      expect(line.querySelector('[data-status="done"]')).toBeTruthy();
+      const details = within(region).getByRole("region", { name: "Details" });
+      expect(details.textContent).toBe("scrubbedEarlier output not shownFinished");
+    });
+
+    test('"Jump to latest" shows when the user scrolls away, gains a dot for a new item, and follows again', async () => {
+      const { source } = setUp({ items: [userDraft("u1"), agentDraft("a1", "Reply")] });
+      const region = await open();
+      const sizes = { scrollHeight: 2000, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      source.write("a", userDraft("u2"));
+      await nextFrame();
+      expect(region.scrollTop).toBe(1500);
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+
+      fireEvent.wheel(region, { deltaY: -100 });
+      region.scrollTop = 1000;
+      fireEvent.scroll(region);
+      const jump = screen.getByRole("button", { name: "Jump to latest" });
+      expect(jump.getAttribute("aria-label")).toBe("Jump to latest");
+      expect(jump.title).toBe("Jump to latest");
+      expect(jump.querySelector("[data-new]")).toBeNull();
+      expect(jump.hasAttribute("aria-description")).toBe(false);
+      source.write("a", agentDraft("a1", "Revised reply"));
+      await nextFrame();
+      expect(jump.querySelector("[data-new]")).toBeNull();
+
+      sizes.scrollHeight = 2400;
+      source.write("a", agentDraft("a2", "While away"));
+      await nextFrame();
+      expect(region.scrollTop).toBe(1000);
+      const dot = jump.querySelector("[data-new]");
+      expect(dot).not.toBeNull();
+      expect(jump.getAttribute("aria-description")).toBe("New activity below");
+      source.write("a", agentDraft("a3", "More while away"));
+      await nextFrame();
+      expect(jump.querySelector("[data-new]")).toBe(dot);
+
+      const smoothScroll = vi.fn();
+      region.scrollTo = smoothScroll;
+      jump.focus();
+      fireEvent.click(jump);
+      expect(smoothScroll).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(region);
+      expect(region.scrollTop).toBe(1900);
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+      sizes.scrollHeight = 2600;
+      source.write("a", userDraft("u3"));
+      await nextFrame();
+      expect(region.scrollTop).toBe(2100);
+    });
+
+    test("growth while following keeps the end in view, and a scroll back near the end follows again", async () => {
+      const { source } = setUp({ items: [userDraft("u1")] });
+      const region = await open();
+      const sizes = { scrollHeight: 1000, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      sizes.scrollHeight = 1200;
+      source.write("a", agentDraft("a1", "Grows"));
+      await nextFrame();
+      expect(region.scrollTop).toBe(700);
+
+      fireEvent.keyDown(region, { key: "PageUp" });
+      region.scrollTop = 200;
+      fireEvent.scroll(region);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+
+      fireEvent.wheel(region, { deltaY: 100 });
+      region.scrollTop = 660;
+      fireEvent.scroll(region);
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+    });
+  });
+
+  describe("older items", () => {
+    function longSetUp(count: number) {
+      const items = Array.from({ length: count }, (_, index) => userDraft(`u${index + 1}`));
+      const result = setUp({ items });
+      const fetches = vi.spyOn(result.source, "fetchTimeline");
+      return { ...result, fetches };
+    }
+
+    test("near the top, fetches the page before the oldest item, one at a time, until none is older", async () => {
+      const { fetches } = longSetUp(120);
+      const region = await open();
+      expect(articles(region)).toHaveLength(50);
+      const opened = fetches.mock.calls.length;
+
+      // jsdom has no layout: every item sits at the top of the view, so the oldest is near it.
+      fakeScroll(region, { scrollHeight: 5000, clientHeight: 500 });
+      fireEvent.wheel(region, { deltaY: -100 });
+      fireEvent.scroll(region);
+      expect(fetches.mock.calls.slice(opened)).toEqual([["a", 71]]);
+      expect(screen.getByText("Loading earlier messages")).toBeTruthy();
+      fireEvent.scroll(region);
+      fireEvent.scroll(region);
+      expect(fetches).toHaveBeenCalledTimes(opened + 1);
+
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      expect(articles(region)).toHaveLength(100);
+      expect(messageText(articles(region)[0]!)).toBe("u21");
+      expect(fetches.mock.calls.at(-1)).toEqual(["a", 21]);
+
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      expect(articles(region)).toHaveLength(120);
+      expect(screen.queryByText("Loading earlier messages")).toBeNull();
+      const loaded = fetches.mock.calls.length;
+      fireEvent.scroll(region);
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      expect(fetches).toHaveBeenCalledTimes(loaded);
+    });
+  });
+
+  test("the page before is fetched several screens ahead of a reader who scrolls up, and not while following", async () => {
+    const screen = 500;
+    const { source } = setUp({
+      items: Array.from({ length: 120 }, (_, index) => userDraft(`u${index + 1}`)),
+    });
+    let above = 6 * screen;
+    const rect = vi.spyOn(Element.prototype, "getBoundingClientRect");
+    onTestFinished(() => rect.mockRestore());
+    rect.mockImplementation(function (this: Element) {
+      return new DOMRect(0, this.hasAttribute("data-seq") ? -above : 0, 100, screen);
+    });
+    const height = vi.spyOn(Element.prototype, "clientHeight", "get").mockReturnValue(screen);
+    onTestFinished(() => height.mockRestore());
+    const fetches = vi.spyOn(source, "fetchTimeline");
+    const region = await open();
+    fakeScroll(region, { scrollHeight: 5000, clientHeight: screen });
+    await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+    fetches.mockClear();
+    above = 4 * screen;
+    region.scrollTop = 4500;
+    fireEvent.scroll(region);
+    expect(fetches).not.toHaveBeenCalled();
+    above = 6 * screen;
+    fireEvent.wheel(region, { deltaY: -100 });
+    region.scrollTop = 4000;
+    fireEvent.scroll(region);
+    expect(fetches).not.toHaveBeenCalled();
+    above = 4 * screen;
+    region.scrollTop = 3500;
+    fireEvent.scroll(region);
+    expect(fetches).toHaveBeenCalledExactlyOnceWith("a", 71);
+  });
+
+  describe("times of messages", () => {
+    test("follow the day when it changes while the view is open", async () => {
+      vi.setSystemTime(new Date(2026, 2, 18, 23, 50));
+      const { source } = setUp({
+        items: [
+          userDraft("u1", "Late", new Date(2026, 2, 18, 23, 30).getTime()),
+          agentDraft("a1", "Before midnight", { time: new Date(2026, 2, 18, 23, 40).getTime() }),
+        ],
+      });
+      const region = await open();
+      expect(times(region)).toEqual(["23:30", "23:40"]);
+      await act(() => vi.advanceTimersByTimeAsync(11 * minute));
+      expect(times(region)).toEqual(["18 Mar 23:30", "18 Mar 23:40"]);
+      await act(() => vi.advanceTimersByTimeAsync(9 * minute));
+      source.write(
+        "a",
+        agentDraft("a2", "After midnight", { author: "Codex", model: null, time: Date.now() }),
+      );
+      await nextFrame();
+      expect(times(region)).toEqual(["18 Mar 23:30", "00:10"]);
+    });
+  });
+
+  /**
+  A small layout for jsdom, which has none: the rows of the column stack from the top, an item
+  100px high and any other row 20px.
+*/
+  function fakeLayout(region: HTMLElement, clientHeight: number) {
+    const column = () => region.firstElementChild!;
+    const height = (element: Element) => (element.hasAttribute("data-seq") ? 100 : 20);
+    const tops = () => {
+      const found = new Map<Element, number>();
+      let y = 0;
+      for (const row of rowsOf(column())) {
+        found.set(row, y);
+        y += height(row);
+      }
+      return { found, total: y };
+    };
+    let top = 0;
+    Object.defineProperties(region, {
+      scrollHeight: { configurable: true, get: () => Math.max(tops().total, clientHeight) },
+      clientHeight: { configurable: true, get: () => clientHeight },
+      scrollTop: {
+        configurable: true,
+        get: () => top,
+        set: (value: number) => {
+          top = Math.max(0, Math.min(value, region.scrollHeight - clientHeight));
+        },
+      },
+    });
+    const rect = (y: number, h: number) =>
+      ({ top: y, bottom: y + h, left: 0, right: 0, x: 0, y, width: 0, height: h }) as DOMRect;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this === region) return rect(0, clientHeight);
+      const { found } = tops();
+      if (this.hasAttribute("data-rows")) {
+        const from = found.get(this.firstElementChild!)!;
+        const last = this.lastElementChild!;
+        return rect(from - top, found.get(last)! + height(last) - from);
+      }
+      if (found.has(this)) return rect(found.get(this)! - top, height(this));
+      if (this.hasAttribute("data-body")) {
+        const entry = this.closest("[data-seq]")!;
+        return rect(found.get(entry)! - top, 100);
+      }
+      return rect(0, 0);
+    });
+  }
+
+  describe("keeping what the user reads in place", () => {
+    test.each([
+      ["", 0],
+      [" while the view scrolls", 150],
+    ])(
+      "an agent message keeps its text in place when the page before it loads%s",
+      async (_, scrolled) => {
+        const items = [
+          userDraft("u0"),
+          ...Array.from({ length: 59 }, (_, index) =>
+            agentDraft(`a${index + 1}`, `Reply ${index + 1}`, { author: "Codex", model: null }),
+          ),
+        ];
+        setUp({ items });
+        const region = await open();
+        expect(articles(region)).toHaveLength(50);
+        fakeLayout(region, 500);
+        region.scrollTop = 4000;
+        fireEvent.scroll(region);
+        fireEvent.wheel(region, { deltaY: -100 });
+        region.scrollTop = scrolled;
+        fireEvent.scroll(region);
+        region.scrollTop = 0;
+        const oldest = region.querySelector<HTMLElement>('[data-seq="11"]')!;
+        expect(screen.getByText("Loading earlier messages")).toBeTruthy();
+        const body = oldest.querySelector<HTMLElement>("[data-body]")!;
+        const before = body.getBoundingClientRect().top;
+
+        await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+        expect(articles(region)).toHaveLength(60);
+        expect(body.getBoundingClientRect().top).toBe(before);
+      },
+    );
+  });
+
+  describe("the way back to the own message", () => {
+    const button = () => screen.queryByRole("button", { name: "Your message" });
+    const replies = (from: number, count: number) =>
+      Array.from({ length: count }, (_, index) => agentDraft(`a${from + index}`, "Reply"));
+    const scrollTo = (region: HTMLElement, top: number) => {
+      fireEvent.wheel(region, { deltaY: top - region.scrollTop });
+      region.scrollTop = top;
+      fireEvent.scroll(region);
+    };
+
+    test("shows while no own message is in view, and leads to the one that is next above", async () => {
+      setUp({ items: [userDraft("u1"), ...replies(1, 9), userDraft("u2"), ...replies(10, 9)] });
+      const region = await open();
+      fakeLayout(region, 500);
+      fireEvent.scroll(region);
+      scrollTo(region, 1500);
+      act(() => button()!.click());
+      expect(region.scrollTop).toBe(952);
+      expect(button()).toBeNull();
+      scrollTo(region, 510);
+      expect(button()).toBeNull();
+      scrollTo(region, 500);
+      act(() => button()!.click());
+      expect(region.scrollTop).toBe(0);
+      expect(button()).toBeNull();
+    });
+
+    test("lines that are not drawn do not hide a message in view", async () => {
+      setUp({ items: [userDraft("u1"), ...replies(1, 2)] });
+      const region = await open();
+      fakeLayout(region, 500);
+      for (const row of region.querySelectorAll("[data-seq]")) {
+        const hidden = document.createElement("div");
+        hidden.getBoundingClientRect = () => new DOMRect();
+        row.after(hidden);
+      }
+      fireEvent.scroll(region);
+      expect(button()).toBeNull();
+    });
+
+    test("loads the message first when the conversation starts after it", async () => {
+      setUp({ items: [userDraft("u1"), ...replies(1, 119)] });
+      const region = await open();
+      fakeLayout(region, 500);
+      region.scrollTop = 4500;
+      fireEvent.scroll(region);
+      expect(articles(region)).toHaveLength(50);
+      act(() => button()!.click());
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      expect(articles(region)).toHaveLength(120);
+      expect(region.scrollTop).toBe(0);
+    });
+
+    test("is not there for messages that no person wrote", async () => {
+      setUp({
+        items: [
+          { id: "u1", kind: "user", text: "Run", time: T0, automatic: "schedule" },
+          ...replies(1, 19),
+        ],
+      });
+      const region = await open();
+      fakeLayout(region, 500);
+      scrollTo(region, 1000);
+      expect(button()).toBeNull();
+    });
+  });
+
+  describe("the resize observer", () => {
+    test('watches the column that appears when an empty session gets its first item, and shows "Jump to latest" only while the end is out of view', async () => {
+      const observed: Element[] = [];
+      let notify = () => {};
+      vi.stubGlobal(
+        "ResizeObserver",
+        class {
+          constructor(callback: () => void) {
+            notify = callback;
+          }
+          observe(element: Element) {
+            observed.push(element);
+          }
+          disconnect() {
+            observed.length = 0;
+          }
+        },
+      );
+      const { source } = setUp();
+      const region = await open();
+      expect(screen.getByText("No messages yet")).toBeTruthy();
+      source.write("a", userDraft("u1"));
+      await nextFrame();
+      const column = region.firstElementChild!;
+      expect(observed).toContain(column);
+
+      const sizes = { scrollHeight: 1000, clientHeight: 400 };
+      fakeScroll(region, sizes);
+      sizes.scrollHeight = 1300;
+      act(() => notify());
+      expect(region.scrollTop).toBe(900);
+
+      fireEvent.wheel(region, { deltaY: -100 });
+      region.scrollTop = 600;
+      fireEvent.scroll(region);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+      sizes.clientHeight = 700;
+      act(() => notify());
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+      sizes.clientHeight = 400;
+      act(() => notify());
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    });
+  });
+
+  describe("tool calls in the timeline", () => {
+    function toolDraft(
+      id: string,
+      tool: Tool,
+      status: ToolStatus = "done",
+      duration: number | null = 400,
+    ): ItemDraft {
+      return { id, kind: "tool", tool, status, duration, time: T0 };
+    }
+    const command = (
+      line: string,
+      output: string | null = null,
+      exitCode: number | null = 0,
+    ): Tool => ({
+      kind: "command",
+      command: line,
+      output,
+      exitCode,
+    });
+    const edit: Tool = {
+      kind: "edit",
+      changes: [
+        {
+          change: "modified",
+          path: "src/a.ts",
+          binary: false,
+          hunks: [{ oldStart: 1, newStart: 1, lines: [{ kind: "added", text: "const a = 1;" }] }],
+        },
+      ],
+    };
+    const itemName = (item: HTMLElement) =>
+      item.getAttribute("aria-label") ??
+      item
+        .querySelector('button[aria-label]:not([aria-label$=" in Changes"])')
+        ?.getAttribute("aria-label") ??
+      item.querySelector(".sr-only")?.textContent ??
+      item.querySelector("button")!.textContent;
+    const toolLine = (region: HTMLElement, name: string) =>
+      articles(region).find((item) => itemName(item) === name)!;
+
+    test("show as lines at their place, in one line that opens, with the changes after the answer", async () => {
+      setUp({
+        items: [
+          userDraft("u1", "Go"),
+          toolDraft("r1", { kind: "read", path: "src/a.ts", lines: null }),
+          toolDraft("e1", edit),
+          agentDraft("a1", "Done"),
+        ],
+      });
+      const region = await open();
+      expect(articles(region).map(itemName)).toEqual(["You", "Claude Code", "1 file changed+1"]);
+      const work = within(region).getByRole("button", { name: "Read a file, edited a file" });
+      expect(work.getAttribute("aria-expanded")).toBe("false");
+      act(() => work.click());
+      expect(articles(region).map(itemName)).toEqual([
+        "You",
+        "Read",
+        "Edit",
+        "Claude Code",
+        "1 file changed+1",
+      ]);
+    });
+
+    test("a failed step shows while the work is closed, until a later try of it passes", async () => {
+      const { source } = setUp({
+        items: [
+          userDraft("u1"),
+          toolDraft("c1", command("pnpm test", "bad", 1), "failed"),
+          toolDraft("e1", edit),
+        ],
+      });
+      const region = await open();
+      const failed = () => within(region).queryByRole("button", { name: /pnpm test, failed/ });
+      expect(failed()!.getAttribute("aria-expanded")).toBe("false");
+      expect(within(region).queryByRole("button", { name: /^Edit/ })).toBeNull();
+      act(() => void source.write("a", toolDraft("c2", command("pnpm test", "ok"))));
+      await nextFrame();
+      expect(failed()).toBeNull();
+    });
+
+    test("the line of the work shows the time of the turn, and that of a step from 10 seconds on", async () => {
+      vi.useFakeTimers({ now: T0 });
+      const at = Date.now();
+      setUp({
+        items: [
+          userDraft("u1", "Go", at - 300_000),
+          { ...toolDraft("c1", command("pnpm build", null), "running"), time: at - 6_000 },
+        ],
+        sessions: [session("a", { state: "working", workingSince: at - 300_000 })],
+      });
+      const region = await open();
+      const line = () => within(region).getByRole("button", { name: "Running pnpm build" });
+      expect(line().textContent).toContain("5m 00s");
+      await act(() => vi.advanceTimersByTimeAsync(5_000));
+      expect(line().textContent).toMatch(/build1[01]s$/);
+    });
+
+    test("work that was opened stays open when earlier steps join it", async () => {
+      const steps = Array.from({ length: 60 }, (_, index) =>
+        toolDraft(`c${index}`, command(`step ${index}`, "ok")),
+      );
+      setUp({ items: steps });
+      const region = await open();
+      fakeScroll(region, { scrollHeight: 5000, clientHeight: 500 });
+      openWork(region);
+      fireEvent.wheel(region, { deltaY: -100 });
+      fireEvent.scroll(region);
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      const work = within(region).getByRole("button", { name: "Ran 60 commands" });
+      expect(work.getAttribute("aria-expanded")).toBe("true");
+      expect(toolLine(region, "Ran step 0, done")).toBeTruthy();
+    });
+
+    test("the time and buttons stand under an own message and the last part of an answer, on hover and keyboard focus", async () => {
+      setUp({
+        items: [
+          userDraft("u1"),
+          agentDraft("a1", "One"),
+          agentDraft("a2", "Two"),
+          userDraft("u2"),
+          agentDraft("a3", "Three"),
+        ],
+      });
+      const region = await open();
+      const under = articles(region).map(
+        (message) => message.querySelector("[data-meta]") !== null,
+      );
+      expect(under).toEqual([true, false, true, true, true]);
+      const hides = [...region.querySelectorAll("[data-meta]")].map((meta) =>
+        meta.className.includes("opacity-0"),
+      );
+      expect(hides).toEqual([true, true, true, true]);
+    });
+
+    test("an answer has no buttons while the agent still works on it", async () => {
+      setUp({
+        items: [userDraft("u1"), agentDraft("a1", "One")],
+        sessions: [session("a", { state: "working" })],
+      });
+      const region = await open();
+      expect(region.querySelectorAll("[data-meta]")).toHaveLength(1);
+    });
+
+    test("a limit that stopped a turn keeps what the agent said closed", async () => {
+      setUp({
+        items: [
+          userDraft("u1"),
+          {
+            id: "t1",
+            kind: "turn-end",
+            outcome: "failed",
+            error: "Weekly limit reached",
+            limit: { resetsAt: null },
+            time: T0,
+          },
+        ],
+      });
+      const region = await open();
+      const line = within(region).getByRole("button", { name: "Details" });
+      expect(within(region).queryByText("Weekly limit reached")).toBeNull();
+      act(() => line.click());
+      expect(within(region).getByText("Weekly limit reached")).toBeTruthy();
+    });
+
+    test("a running command from a script grows its output, then shows done", async () => {
+      const script: Script = {
+        session: "a",
+        steps: [
+          {
+            delay: 100,
+            add: {
+              id: "c1",
+              kind: "tool",
+              tool: command("pnpm build", ""),
+              status: "running",
+              duration: null,
+            },
+          },
+          { delay: 100, append: { id: "c1", text: "one\n" } },
+          { delay: 100, append: { id: "c1", text: "two\n" } },
+          { delay: 100, tool: { id: "c1", status: "done", exitCode: 0 } },
+          {
+            delay: 100,
+            add: { id: "e1", kind: "tool", tool: edit, status: "running", duration: null },
+          },
+          { delay: 500, tool: { id: "e1", status: "done" } },
+        ],
+      };
+      setUp({ sessions: [session("a", { state: "working" })], scripts: [script] });
+      const region = await open();
+      await act(() => vi.advanceTimersByTimeAsync(116));
+      const work = within(region).getByRole("button", { name: "Running pnpm build" });
+      act(() => work.click());
+      expect(toolLine(region, "Running pnpm build, running")).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      const output = () => region.querySelector("[data-output]")!.textContent;
+      expect(output()).toBe("one");
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(output()).toBe("one\ntwo");
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      const done = within(region).getByRole("button", { name: "Ran pnpm build, done" });
+      expect(done.getAttribute("aria-expanded")).toBe("true");
+      expect(done.querySelector("[data-status]")!.getAttribute("data-status")).toBe("done");
+
+      await act(() => vi.advanceTimersByTimeAsync(100));
+      expect(within(region).getByRole("button", { name: "Editing a.ts" })).toBe(work);
+      const editing = within(region).getByRole("button", { name: /^Edit ?a.ts/ });
+      expect(editing.querySelector("[data-status]")!.getAttribute("data-status")).toBe("running");
+      await act(() => vi.advanceTimersByTimeAsync(500));
+      expect(editing.textContent).toBe("Edita.ts src+1");
+    });
+
+    test('the live region says "Command failed" once when a command fails while the session is open', async () => {
+      const { source } = setUp({
+        items: [
+          toolDraft("old", command("false", null, 1), "failed"),
+          toolDraft("c1", command("pnpm build", ""), "running", null),
+        ],
+      });
+      const region = await open();
+      const live = region.parentElement!.querySelector('[aria-live="polite"]')!;
+      expect(live.textContent).toBe("");
+      act(
+        () =>
+          void source.write(
+            "a",
+            toolDraft("c1", command("pnpm build", "x\n", null), "running", null),
+          ),
+      );
+      await nextFrame();
+      expect(live.textContent).toBe("");
+      act(
+        () =>
+          void source.write("a", toolDraft("c1", command("pnpm build", "x\n", 2), "failed", 900)),
+      );
+      await nextFrame();
+      expect(live.textContent).toBe("Command failed");
+      act(
+        () =>
+          void source.write(
+            "a",
+            toolDraft("c1", command("pnpm build", "x\ny\n", 2), "failed", 900),
+          ),
+      );
+      act(
+        () =>
+          void source.write(
+            "a",
+            toolDraft("s1", { kind: "fetch", url: "x", output: null }, "failed"),
+          ),
+      );
+      act(() => void source.write("a", toolDraft("c2", command("ls"), "done")));
+      await nextFrame();
+      expect(live.textContent).toBe("Command failed");
+    });
+
+    test("open tool lines stay open while the view stays open, and start closed when it opens again", async () => {
+      const items = [
+        ...Array.from({ length: 60 }, (_, index) => userDraft(`u${index}`)),
+        toolDraft("c1", command("pnpm test", "ok")),
+      ];
+      const { source } = setUp({ items });
+      let region = await open();
+      const button = () => within(region).getByRole("button", { name: /pnpm test/ });
+      openWork(region);
+      expect(button().getAttribute("aria-expanded")).toBe("true");
+      act(
+        () =>
+          void source.write("a", toolDraft("c1", command("pnpm test", "ok\nmore"), "done", 500)),
+      );
+      act(() => void source.write("a", userDraft("u-new")));
+      await nextFrame();
+      fakeScroll(region, { scrollHeight: 5000, clientHeight: 500 });
+      fireEvent.wheel(region, { deltaY: -100 });
+      fireEvent.scroll(region);
+      await act(() => vi.advanceTimersByTimeAsync(olderPageDelay));
+      expect(articles(region)).toHaveLength(62);
+      expect(button().getAttribute("aria-expanded")).toBe("true");
+      expect(region.querySelector("[data-output]")!.textContent).toBe("ok\nmore");
+
+      await act(async () => showView({ kind: "new" }));
+      region = await open();
+      expect(region.querySelector("[data-output]")).toBeNull();
+      expect(region.querySelector("[data-work]")!.getAttribute("aria-expanded")).toBe("false");
+    });
+
+    test("opening details when everything fits keeps following, and when it does not, keeps the line in place and stops following", async () => {
+      setUp({
+        items: [
+          userDraft("u1"),
+          toolDraft("c1", command("pnpm test", "ok")),
+          toolDraft("c2", command("pnpm lint", "ok")),
+        ],
+      });
+      const region = await open();
+      openWork(region);
+      const sizes = { scrollHeight: 400, clientHeight: 500 };
+      fakeScroll(region, sizes);
+      act(() =>
+        within(region)
+          .getByRole("button", { name: /pnpm test/ })
+          .click(),
+      );
+      expect(screen.queryByRole("button", { name: "Jump to latest" })).toBeNull();
+      sizes.scrollHeight = 1000;
+      region.scrollTop = 500;
+      const button = within(region).getByRole("button", { name: /pnpm lint/ });
+      sizes.scrollHeight = 1300;
+      act(() => button.click());
+      expect(region.scrollTop).toBe(500);
+      expect(screen.getByRole("button", { name: "Jump to latest" })).toBeTruthy();
+    });
+  });
+
+  describe("in the app with real timers", () => {
+    beforeEach(() => {
+      restoreRealTimers();
+    });
+
+    test("a session's changed files show their paths from its project folder or its worktree", async () => {
+      const editOf = (path: string): ItemDraft => ({
+        id: "e1",
+        kind: "tool",
+        tool: {
+          kind: "edit",
+          changes: [
+            {
+              change: "modified",
+              path,
+              binary: false,
+              hunks: [{ oldStart: 1, newStart: 1, lines: [{ kind: "added", text: "x" }] }],
+            },
+          ],
+        },
+        status: "done",
+        duration: 400,
+        time: T0,
+      });
+      const answer = agentDraft("m1", "Done.", { time: T0 + 1 });
+      const worktreeFolder = "/home/dev/.whaleshark/worktrees/w";
+      const source = createMockSource({
+        projects: [project("p1", "notes", "/work/notes")],
+        sessions: [
+          session("a", { project: "p1", title: "In the project" }),
+          session("w", {
+            project: "p1",
+            title: "In a worktree",
+            worktree: { branch: "ws/topic", state: "ready" },
+          }),
+        ],
+        timelines: {
+          a: [editOf("/work/notes/src/notes.js"), answer],
+          w: [editOf(worktreeFolder + "/src/notes.js"), answer],
+        },
+      });
+      renderApp({ source });
+      const shownPaths = () =>
+        [...document.querySelectorAll("[data-column] article bdi")].map((path) => path.textContent);
+      act(() => showView({ kind: "session", id: "a" }));
+      const changed = async () =>
+        fireEvent.click(await screen.findByRole("button", { name: /^1 file changed/ }));
+      await changed();
+      expect(shownPaths()).toEqual(["src/notes.js"]);
+      expect(screen.getByTitle("/work/notes/src/notes.js")).toBeTruthy();
+      act(() => showView({ kind: "session", id: "w" }));
+      await waitFor(() => expect(shownPaths()).toEqual([]));
+      await changed();
+      expect(shownPaths()).toEqual(["src/notes.js"]);
+      expect(screen.getByTitle(worktreeFolder + "/src/notes.js")).toBeTruthy();
+    });
+
+    test("stopping one persistent job leaves the other job and regular shell alone", async () => {
+      const source = createMockSource({
+        projects: [project("p1")],
+        sessions: [session("s1")],
+        timelines: { s1: [userDraft("u1")] },
+      });
+      const terminals = createMockTerminalSource(source, [
+        record({ job: "Web", startedBy: "agent" }),
+        record({ id: "t2", job: "Server", startedBy: "agent" }),
+        record({ id: "t3" }),
+      ]);
+      renderApp({ source, terminals });
+      await openSession("s1");
+      fireEvent.click(await screen.findByRole("button", { name: "Stop Web" }));
+      await screen.findByRole("button", { name: "Stop Server" });
+      expect(screen.queryByRole("button", { name: "Stop Web" })).toBeNull();
+      const result = await terminals("local", 0, "s1").list();
+      expect(result.ok && result.value.terminals.map((t) => t.id)).toEqual(["t2", "t3"]);
+    });
+
+    describe("your messages", () => {
+      test("says so when there are none, lists only what the person typed, twenty at a time, and a click goes to one", async () => {
+        const drafts: ItemDraft[] = [];
+        for (let index = 1; index <= 21; index++) {
+          drafts.push(userDraft(`u${index}`, `Question ${index}`));
+        }
+        drafts.push(agentDraft("a1", "The answer", { model: null }));
+        drafts.push({
+          id: "auto",
+          kind: "user",
+          text: "Sent by a schedule",
+          automatic: "Nightly",
+          time: T0 - minute,
+        });
+        drafts.push({
+          id: "relayed",
+          kind: "user",
+          text: "Sent from another session",
+          from: { session: "b" },
+          time: T0 - minute,
+        });
+        const source = createMockSource({
+          projects: [project("p1")],
+          sessions: [session("a"), session("b")],
+          timelines: { a: drafts },
+        });
+        const { user } = renderApp({ source });
+        await act(async () => showView({ kind: "session", id: "b" }));
+        await openMessages(user);
+        expect(await screen.findByText("You have not sent a message yet")).toBeTruthy();
+        await user.keyboard("{Escape}");
+        await act(async () => showView({ kind: "session", id: "a" }));
+        const conversation = await screen.findByRole("region", { name: "Conversation" });
+        await within(conversation).findByText("The answer");
+        await openMessages(user);
+        const popup = await screen.findByRole("dialog", { name: "Your messages" });
+        const listed = () =>
+          within(popup)
+            .getAllByRole("listitem")
+            .map((item) => item.querySelector("span")?.textContent);
+        expect(listed()).toHaveLength(20);
+        expect(listed()[0]).toBe("Question 21");
+        expect(within(popup).queryByText("Sent by a schedule")).toBeNull();
+        expect(within(popup).queryByText("Sent from another session")).toBeNull();
+        await user.click(within(popup).getByRole("button", { name: "Show earlier messages" }));
+        await waitFor(() => expect(listed()).toHaveLength(21));
+        expect(listed().at(-1)).toBe("Question 1");
+        expect(within(popup).queryByRole("button", { name: "Show earlier messages" })).toBeNull();
+        vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"], shouldAdvanceTime: true });
+        fireEvent.click(within(popup).getByText("Question 3").closest("button")!);
+        await waitFor(() =>
+          expect(screen.queryByRole("dialog", { name: "Your messages" })).toBeNull(),
+        );
+        const target = conversation.querySelector("[data-target]");
+        expect(target?.textContent).toContain("Question 3");
+        await act(async () => vi.advanceTimersByTime(1000));
+        expect(conversation.querySelector("[data-target]")).toBe(target);
+        await act(async () => vi.advanceTimersByTime(1000));
+        expect(conversation.querySelector("[data-target]")).toBeNull();
+      });
+    });
+  });
+});

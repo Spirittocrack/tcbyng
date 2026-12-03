@@ -1,0 +1,133 @@
+import {
+  isForEveryDevice,
+  newestSetting,
+  savedSettings,
+  type PerComputerSettingName,
+  type SavedSettingName,
+  type SavedSettingValue,
+} from "@whaleshark/protocol";
+import { useCallback, useSyncExternalStore } from "react";
+import { ownKept } from "./kept";
+
+type Computer<Name extends SavedSettingName> = Name extends PerComputerSettingName
+  ? [computer: string]
+  : [];
+
+const listeners = new Map<string, Set<() => void>>();
+const readBefore = new Map<string, { text: string | null; value: unknown }>();
+
+const wholeName = (name: SavedSettingName, computer?: string) =>
+  computer === undefined ? name : `${name}/${computer}`;
+
+ownKept.onChange((changed) => {
+  const names = changed === "" ? [...listeners.keys()] : [changed.split("/", 1)[0]!];
+  for (const name of names) for (const listener of listeners.get(name) ?? []) listener();
+});
+
+/** The setting's value, or its default when none is stored or this version does not know it. */
+export function readSavedSetting<Name extends SavedSettingName>(
+  name: Name,
+  ...[computer]: Computer<Name>
+): SavedSettingValue<Name> {
+  const key = wholeName(name, computer);
+  const text = ownKept.text(key);
+  let known = readBefore.get(key);
+  if (known?.text !== text) known = undefined;
+  if (!known) {
+    const setting = savedSettings[name];
+    known = { text, value: setting.read(ownKept.get(key)?.value) ?? setting.initial };
+    readBefore.set(key, known);
+  }
+  return known.value as SavedSettingValue<Name>;
+}
+
+/** The setting's value as it is stored, unchecked, or undefined when none is. */
+export function storedSetting(name: SavedSettingName): unknown {
+  return ownKept.get(name)?.value;
+}
+
+/** Keeps the value and tells every listener, also in other windows. A value not allowed is ignored. */
+export function writeSavedSetting<Name extends SavedSettingName>(
+  name: Name,
+  value: SavedSettingValue<Name>,
+  ...[computer]: Computer<Name>
+) {
+  if (savedSettings[name].read(value) !== undefined)
+    ownKept.change(wholeName(name, computer), value);
+}
+
+/** Calls the listener after a change of any of the settings, for any computer. Returns a stop. */
+export function watchSavedSettings(names: readonly SavedSettingName[], listener: () => void) {
+  for (const name of names) {
+    const own = listeners.get(name) ?? new Set();
+    listeners.set(name, own.add(listener));
+  }
+  return () => {
+    for (const name of names) listeners.get(name)?.delete(listener);
+  };
+}
+
+/** The setting's value and a function that changes it. */
+export function useSavedSetting<Name extends SavedSettingName>(
+  name: Name,
+  ...computer: Computer<Name>
+) {
+  const [on] = computer;
+  const read = () => readSavedSetting(name, ...computer);
+  const watch = useCallback((listener: () => void) => watchSavedSettings([name], listener), [name]);
+  const write = useCallback(
+    (value: SavedSettingValue<Name>) =>
+      writeSavedSetting(name, value, ...((on === undefined ? [] : [on]) as Computer<Name>)),
+    [name, on],
+  );
+  return [useSyncExternalStore(watch, read, read), write] as const;
+}
+
+/** A setting as an earlier version kept it, with the value unchecked. */
+export interface EarlierSetting {
+  name: SavedSettingName;
+  computer?: string;
+  value: unknown;
+}
+
+/**
+ * Keeps a value of an earlier version as it is, so that one this version does not know is not lost.
+ * With `isNew` it was chosen after the values stored now.
+ */
+export function keepEarlierSetting({ name, value, computer }: EarlierSetting, isNew: boolean) {
+  if (isNew) ownKept.stamp(wholeName(name, computer), value);
+  else ownKept.write(wholeName(name, computer), value);
+}
+
+export function isSettingStored({ name, computer }: EarlierSetting) {
+  return ownKept.text(wholeName(name, computer)) !== null;
+}
+
+/**
+ * Gives everything saved for one name of a computer to another. It replaces what the new name has,
+ * unless that was changed later. A choice that other devices know by the old name is a new change.
+ */
+export function renameComputer(from: string, to: string) {
+  for (const name of Object.keys(savedSettings) as SavedSettingName[]) {
+    const setting = savedSettings[name];
+    if (setting.perComputer) {
+      const [before, after] = [wholeName(name, from), wholeName(name, to)];
+      const moved = ownKept.get(before);
+      if (!moved) continue;
+      const isOlder = newestSetting(ownKept.get(after), moved, ownKept.now()) === "mine";
+      const text = ownKept.text(before)!;
+      if (isOlder && ownKept.get(after)?.stamp) ownKept.remove(before);
+      else if (ownKept.put(after, text)) ownKept.remove(before);
+    } else if (setting.kind === "computer") {
+      const chosen = ownKept.get(name);
+      if (chosen?.value !== from) continue;
+      if (isForEveryDevice(name, from)) ownKept.stamp(name, to);
+      else ownKept.write(name, to, chosen.stamp);
+    }
+  }
+}
+
+/** Forgets what storage did not take. */
+export function resetSavedSettings() {
+  ownKept.reset();
+}

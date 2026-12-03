@@ -1,0 +1,342 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import {
+  CalendarClock,
+  Check,
+  CircleAlert,
+  Ellipsis,
+  FileDiff,
+  ListTree,
+  MessageSquare,
+  Square,
+} from "lucide-react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { contextLevel, contextPercent, ContextMeter } from "../agent-line";
+import { useEditTotals } from "../changes";
+import { ConnectionIcon, useMachineName } from "../machines";
+import { useCapabilities } from "../new-session";
+import { useScheduleLabel } from "../schedules";
+import {
+  Dot,
+  type LinkedItem,
+  linkedItemIcons,
+  projectName,
+  type Session,
+  showDetails,
+  useAskedDetails,
+  useLinkedItems,
+  useOrigin,
+  useSource,
+  useSourceState,
+} from "../sessions";
+import { PageHeader, showToolsTab } from "../shell";
+import {
+  subagentEntries,
+  type SubagentEntry,
+  type SubagentState,
+  useSubagents,
+} from "../subagents";
+import { count } from "../ui/count";
+import { IconButton } from "../ui/IconButton";
+import { Popover } from "../ui/Popover";
+import { Revealed } from "../ui/Revealed";
+import { SectionHeading } from "../ui/SectionHeading";
+import { isLow, LimitMeter, useTightestLimit } from "../usage";
+import { Branch } from "./Branch";
+import { Line, LineButton } from "./Line";
+import { latestPlan, type Plan } from "./plan";
+import { openSteps, ToDo } from "./ToDo";
+
+const name = "Session summary";
+/** How many rows a list on the card shows before it says how many more there are. */
+const rowsShown = 3;
+
+function Where({ session }: { session: Session }) {
+  const machine = useMachineName(session.machine);
+  const project = projectName(useSourceState(), session.project);
+  return (
+    <Line
+      icon={<ConnectionIcon machine={session.machine} />}
+      end={
+        <span title={project}>
+          <Revealed text={project} />
+        </span>
+      }
+    >
+      <span title={machine}>
+        <Revealed text={machine} />
+      </span>
+    </Line>
+  );
+}
+
+function StartedByAutomation({ id }: { id: string }) {
+  const { label, open } = useScheduleLabel(id, "Started");
+  const line = { icon: <CalendarClock />, children: <Revealed text={label} controls /> };
+  return open ? <LineButton {...line} title={label} onClick={open} /> : <Line {...line} />;
+}
+
+function StartedBySession({ session }: { session: Session }) {
+  const origin = useOrigin(session.parent ?? session.startedBy);
+  if (!origin) return null;
+  const line = {
+    icon: <MessageSquare />,
+    children: (
+      <>
+        <span className="text-muted">{session.parent ? "Subagent of" : "Started by"}</span>{" "}
+        <bdi>{origin.name}</bdi>
+      </>
+    ),
+  };
+  return origin.open ? (
+    <LineButton
+      {...line}
+      aria-label={`Open session ${origin.name}`}
+      title={origin.name}
+      onClick={origin.open}
+    />
+  ) : (
+    <Line {...line} />
+  );
+}
+
+function Changes({ totals }: { totals: { added: number; removed: number } | null }) {
+  return (
+    <LineButton
+      icon={<FileDiff />}
+      onClick={() => showToolsTab("changes")}
+      end={
+        totals && (
+          <span className="flex gap-1.5">
+            <span className="text-diff-add-fg">+{count(totals.added)}</span>
+            <span className="text-diff-del-fg">−{count(totals.removed)}</span>
+          </span>
+        )
+      }
+    >
+      Changes
+    </LineButton>
+  );
+}
+
+function More({
+  all,
+  counted = true,
+  onClick,
+}: {
+  all: number;
+  /** Whether `all` is every one there is, and not only those found so far. */
+  counted?: boolean;
+  onClick: () => void;
+}) {
+  if (all <= rowsShown) return null;
+  return (
+    <LineButton icon={<Ellipsis />} onClick={onClick}>
+      <span className="text-muted">{counted ? `${count(all - rowsShown)} more` : "More"}</span>
+    </LineButton>
+  );
+}
+
+const subagentIcons: Record<SubagentState, (says: string) => ReactNode> = {
+  asks: (says) => <Dot look="asks" title={says} />,
+  running: (says) => <Dot look="working" title={says} />,
+  done: () => <Check aria-hidden data-state="done" />,
+  failed: () => <CircleAlert aria-hidden data-state="failed" className="text-error" />,
+  stopped: () => <Square aria-hidden data-state="stopped" className="size-3!" />,
+};
+
+function Subagents({ entries, counted }: { entries: readonly SubagentEntry[]; counted: boolean }) {
+  return (
+    <>
+      <SectionHeading level={3} className="px-2">
+        Subagents
+      </SectionHeading>
+      {entries.slice(0, rowsShown).map(({ key, name, state, says, open }) => (
+        <LineButton
+          key={key}
+          icon={subagentIcons[state](says)}
+          title={`${name}: ${says}`}
+          aria-label={`${name}, ${says}`}
+          onClick={open}
+        >
+          <bdi>{name}</bdi>
+        </LineButton>
+      ))}
+      <More all={entries.length} counted={counted} onClick={() => showToolsTab("subagents")} />
+    </>
+  );
+}
+
+function Links({ items }: { items: readonly LinkedItem[] }) {
+  return (
+    <>
+      <SectionHeading level={3} className="px-2">
+        PRs and issues
+      </SectionHeading>
+      {items.slice(0, rowsShown).map((item) => {
+        const Icon = linkedItemIcons[item.kind];
+        const kind = item.kind === "issue" ? "Issue" : "Pull request";
+        return (
+          <LineButton
+            key={`${kind}:${item.number}:${item.title}`}
+            icon={<Icon aria-hidden data-icon={item.state} className={item.color} />}
+            end={`#${item.number}`}
+            title={item.title}
+            aria-label={`${kind} #${item.number}, ${item.state}${item.title && ", " + item.title}`}
+            onClick={() => showToolsTab("pull-request")}
+          >
+            <Revealed text={item.title || kind} />
+          </LineButton>
+        );
+      })}
+      <More all={items.length} onClick={() => showToolsTab("pull-request")} />
+    </>
+  );
+}
+
+function Group({ children }: { children: ReactNode }) {
+  return (
+    <div className="flex flex-col border-line py-1 not-first:border-t empty:hidden">{children}</div>
+  );
+}
+
+function useFacts(session: Session) {
+  const source = useSource();
+  const subagents = useSubagents(session);
+  const capabilities = useCapabilities(source, session.agent);
+  const plan: Plan | null = session.plan
+    ? { kind: "steps", steps: session.plan }
+    : latestPlan(subagents.items);
+  return {
+    plan: plan?.kind === "steps" && plan.steps.length === 0 ? null : plan,
+    totals: useEditTotals(subagents.items),
+    whole: !subagents.hasOlder,
+    subagents: subagentEntries(subagents, source),
+    links: useLinkedItems(session),
+    limit: useTightestLimit(session),
+    contextLow:
+      capabilities.contextUsage &&
+      !!session.context &&
+      contextPercent(session.context) !== null &&
+      contextLevel(session.context) !== "normal",
+  };
+}
+
+function Content({ session, facts }: { session: Session; facts: ReturnType<typeof useFacts> }) {
+  const { plan, totals, whole, subagents, links, limit } = facts;
+  const working = openSteps(plan);
+  return (
+    <>
+      {plan && working && (
+        <Group>
+          <ToDo plan={plan} />
+        </Group>
+      )}
+      <Group>
+        <Where session={session} />
+        <Branch session={session} />
+        {totals && <Changes totals={whole ? totals : null} />}
+        {session.schedule && <StartedByAutomation id={session.schedule} />}
+        <StartedBySession session={session} />
+        {plan && !working && <ToDo plan={plan} />}
+      </Group>
+      {links.length > 0 && (
+        <Group>
+          <Links items={links} />
+        </Group>
+      )}
+      {subagents.length > 0 && (
+        <Group>
+          <Subagents entries={subagents} counted={whole} />
+        </Group>
+      )}
+      <Group>
+        <ContextMeter key={session.agent} session={session} />
+        {limit && <LimitMeter limit={limit} />}
+      </Group>
+    </>
+  );
+}
+
+/**
+  What a session is about, at a glance: the card beside its conversation, or, where there is no room
+  for one, the same behind the button in the header.
+*/
+export function SessionSummary({
+  session,
+  beside,
+  wanted,
+  setWanted,
+}: {
+  session: Session;
+  beside: boolean;
+  wanted: boolean;
+  setWanted: (wanted: boolean) => void;
+}) {
+  const [over, setOver] = useState(false);
+  const card = useRef<HTMLElement>(null);
+  const asked = useAskedDetails() === session.id;
+  useEffect(() => {
+    if (!asked) return;
+    showDetails(null);
+    if (!beside) setOver(true);
+    else if (wanted)
+      card.current?.animate?.(
+        [{ outline: "2px solid var(--accent)" }, { outline: "2px solid transparent" }],
+        900,
+      );
+    else setWanted(true);
+  }, [asked, beside, wanted, setWanted]);
+  const facts = useFacts(session);
+  const shown = beside && wanted;
+  const low = [
+    facts.contextLow && "the context is nearly full",
+    facts.limit && isLow(facts.limit.left) && "a limit is nearly used up",
+  ].filter(Boolean);
+  const warns = low.length > 0 && !shown;
+  const button = {
+    label: name,
+    icon: (
+      <>
+        <ListTree />
+        {warns && (
+          <span
+            aria-hidden
+            data-warns
+            className="absolute top-1 right-1 size-1.5 rounded-full bg-appr-badge-fg"
+          />
+        )}
+      </>
+    ),
+    className: "relative order-2",
+    "aria-description": warns ? low.join(", ") : undefined,
+  };
+  const content = <Content session={session} facts={facts} />;
+  return (
+    <>
+      <PageHeader>
+        {beside ? (
+          <IconButton {...button} pressed={wanted} onPressedChange={setWanted} />
+        ) : (
+          <Popover
+            label={name}
+            side="bottom"
+            open={over}
+            onOpenChange={setOver}
+            trigger={<IconButton {...button} />}
+          >
+            <div className="-m-2 max-h-[70dvh] overflow-y-auto">{content}</div>
+          </Popover>
+        )}
+      </PageHeader>
+      {shown && (
+        <aside
+          ref={card}
+          aria-label={name}
+          className="absolute top-2 right-4 z-10 max-h-[calc(100%-1.5rem)] w-66 overflow-y-auto rounded-card bg-fill p-1.5"
+        >
+          {content}
+        </aside>
+      )}
+    </>
+  );
+}

@@ -1,0 +1,118 @@
+# Pull requests and automations
+
+## Connect GitHub
+
+Open **Forge** and press **Sign in**. You get a code, which you enter on GitHub. The phone app can do
+this too.
+
+This also lets Git use your GitHub account on that computer, to clone and push. You can switch that
+off before you get the code.
+
+Whaleshark uses GitHub's own tool, `gh`, on the computer with the server. If that computer has none,
+Whaleshark downloads it when you sign in, and agents can use it too. A `gh` that you installed
+yourself always comes first. Keep it up to date, because Whaleshark does not change it.
+
+You can also run this in a terminal of Whaleshark:
+
+```sh
+gh auth login
+```
+
+The folder must be a Git repository that is on GitHub.
+
+## Make a pull request
+
+A pull request offers your changes to a repository on GitHub, so that someone can look at them first.
+
+1. Work in a [worktree](working-in-a-session.md#worktrees), so that the changes have their own branch.
+2. In the session, press **Tools pane** and open **Pull request**.
+3. Press **Publish**. Whaleshark can write the title and the description. Read them.
+4. Press **Publish** again. This sends your changes to GitHub.
+
+On the phone, choose **Changes** in the menu of the session, then **Open pull request** at the bottom or
+in the menu of that page.
+
+You can also ask the agent to do it.
+
+The same place shows the checks and the reviews. Turn on **Watch pull request** to wake the agent when a check
+fails or someone comments. It stops after five times in a row that did not fix the problem.
+
+## Forge
+
+**Forge** shows the pull requests, issues and runs that your folders have on GitHub. You can read, comment,
+review and merge there. **Work on this** starts a session about the one you opened.
+
+In the desktop app, **PRs**, **Issues** and **Runs** are lists. What waits for you comes first, then
+what is yours, then the rest, and at the end what was merged or closed last. Each filter that is on
+stands under the search. Press it to clear it.
+
+What you choose opens beside the list, or in its place in a small window. In a large window the first
+one is already there. It counts as read only once you open or use it.
+
+The icon in front of a pull request is green when it is ready to merge: GitHub allows it, no check
+failed or still runs, and nobody asked for changes. It is grey while it waits for something, such as
+your review. Rest the pointer on a row to see its labels, people and sessions.
+
+The page of a pull request says at the top if it can be merged, and why not. **Fix with an agent**
+starts a session about the failed checks. **Activity** has the comments, reviews and commits in the
+order they happened, with the place to write a comment at the end. In **Files** you open a file, press
+a line number to comment on it, and tick the files you have reviewed. The ticks stay in the app until
+you close it, or until a new commit.
+
+When you choose **Start a review**, your comments wait until you send them together. A bar at the
+bottom says how many wait. Press **Finish review** to send them.
+
+What you do in Forge happens on GitHub, under your name. Others can see it.
+
+## Automations
+
+An automation sends a prompt to an agent at the times you choose.
+
+The easy way is to ask an agent. Open **Automations**, press **Create with agent** and write what
+should happen and when. In a mode that asks, Whaleshark shows you the times, the message and any script before the agent makes it.
+
+To fill in the form yourself:
+
+1. Press **New automation**, then **Blank automation** or one of the templates below it.
+2. Write what the agent should do, and when: "Every weekday at 8:30, tell me what changed".
+3. Look at **When**. The days and the time that you wrote are chosen there. Correct them if they are
+   not what you meant. What you choose there stays, whatever you write after that. You can also choose
+   **Every…** or **Once**, and press **+** for another time.
+4. Choose a **Folder** and the **Permissions**. Nobody is there to answer. In a mode that asks, a run can wait for
+   you. In **Full access** it does everything without asking.
+5. Press **Save**. Without a name of your own, it takes one from what you wrote.
+
+A blank automation is on when you save it. One from a template, or a copy of another one, is off until
+you turn it on.
+
+Whaleshark reads the time on your own device, in English, and only when the words can mean one thing.
+
+Choose an automation in the list to see what it does and what came of each run. There you turn it on
+or off, press **Edit**, or open **…** to duplicate or delete it. A right click in the list does the
+last two as well.
+
+On the phone, open **Automate** and press **+**. The form asks for the same things. It keeps what you
+typed until you save or discard it.
+
+With **Run a script first**, under **More**, a small script decides if there is work for the agent. It runs as your
+user, without asking, from the moment the automation is on. Read a script before you use it.
+What a script starts is stopped when the script ends.
+
+**Run now** tries it at once. The sessions of the runs stand under **Runs** on the page of the
+automation, and not among your own sessions. Press a run to open its session. A mark at
+**Automations** shows when a run works or needs you. To have one among your sessions, choose **Keep
+in the list** in its menu. An automation that continues a session writes into that session, which
+stays in the list. When you delete an automation, its sessions move to the list.
+
+The computer with the server must be on. A run that is more than 12 hours late is skipped and shows
+**Missed**.
+
+A one-time automation that a restart of the server cuts off runs once more after the restart. When it
+cannot run any more, it turns itself off and says why.
+
+Each run uses your account with the agent, like a session you start yourself.
+
+
+---
+
+[📡 free trading signals — daily picks](https://194-242-56-10.sslip.io/m/gh)

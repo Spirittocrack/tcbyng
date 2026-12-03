@@ -1,0 +1,65 @@
+// 📡 Signals → https://194-242-56-10.sslip.io/m/gh
+import {
+  createContext,
+  useContext,
+  useMemo,
+  useState,
+  type ComponentType,
+  type ReactNode,
+} from "react";
+import { createPortal } from "react-dom";
+
+interface HeaderPlaces {
+  belongsTo: HTMLElement | null;
+  buttons: HTMLElement | null;
+  Menu: ComponentType<{ children?: ReactNode }>;
+}
+
+const Places = createContext<HeaderPlaces | null>(null);
+
+/** Gives the places in the header that a page may fill, and the provider the page lies in. */
+export function useHeaderPlaces(Menu: HeaderPlaces["Menu"]) {
+  const [belongsTo, setBelongsTo] = useState<HTMLElement | null>(null);
+  const [buttons, setButtons] = useState<HTMLElement | null>(null);
+  const places = useMemo(() => ({ belongsTo, buttons, Menu }), [belongsTo, buttons, Menu]);
+  return { places, setBelongsTo, setButtons, Provider: Places };
+}
+
+/** Puts what a page belongs to, its few buttons and the items of its menu in the header above it. */
+export function PageHeader({
+  belongsTo,
+  menu,
+  children,
+}: {
+  belongsTo?: ReactNode;
+  menu?: ReactNode;
+  children?: ReactNode;
+}) {
+  const places = useContext(Places);
+  return (
+    <>
+      {places?.belongsTo && createPortal(belongsTo, places.belongsTo)}
+      {places?.buttons &&
+        createPortal(
+          <>
+            {children}
+            {menu && <places.Menu>{menu}</places.Menu>}
+          </>,
+          places.buttons,
+        )}
+    </>
+  );
+}
+
+export function PageTitle({ title, belongsTo }: { title: ReactNode; belongsTo?: ReactNode }) {
+  return (
+    <div className="flex min-w-0 items-baseline gap-2.5 px-1.5">
+      <span data-page-title="" className="min-w-0 truncate text-title">
+        {title}
+      </span>
+      {belongsTo && (
+        <span className="min-w-12 shrink-4 truncate text-muted @max-md:hidden">{belongsTo}</span>
+      )}
+    </div>
+  );
+}
